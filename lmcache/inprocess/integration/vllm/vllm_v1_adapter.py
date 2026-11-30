@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 import fcntl
@@ -703,6 +703,7 @@ class ReqMeta:
     sparse_lmcache_cached_tokens: int = 0
     sparse_block_ids: list[int] = field(default_factory=list)
     sparse_is_decode_phase: bool = False
+    sparse_decode_step: int = -1
 
     @staticmethod
     def from_request_tracker(
@@ -859,6 +860,7 @@ class ReqMeta:
             ),
             sparse_block_ids=[int(x) for x in tracker.allocated_block_ids],
             sparse_is_decode_phase=sparse_is_decode_phase,
+            sparse_decode_step=input_token_len - tracker.prompt_len - 1,
         )
 
 
@@ -1223,11 +1225,10 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             or parallel.decode_context_parallel_size != 1
             or vllm_config.speculative_config is not None
             or scheduler.async_scheduling
-            or scheduler.max_num_seqs != 1
         ):
             raise ValueError(
-                "SSD Sparse KV TP expects one TP group, max_num_seqs=1, "
-                "and synchronous scheduling without context parallelism "
+                "SSD Sparse KV TP expects one TP group and synchronous "
+                "scheduling without context parallelism "
                 "or speculative decoding"
             )
         if (
@@ -1513,10 +1514,14 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             self._start_load_kv(forward_context, **kwargs)
             ctx = self._sparse_current_step_context or {}
             status = (
+                tuple(kwargs.get("request_ids", ())),
                 tuple(ctx.get("req_ids", ())),
                 ctx.get("host_sparse_decode_ready", False),
-                ctx.get("host_local_tokens", 0),
-                ctx.get("aissd_tp_prefix_tokens", 0),
+                ctx.get("aissd_tp_num_tokens", 0),
+                ctx.get("aissd_tp_batch_rows", ()),
+                ctx.get("aissd_tp_query_rows", ()),
+                ctx.get("aissd_tp_decode_steps", ()),
+                ctx.get("aissd_tp_prefix_tokens", ()),
             )
         except Exception as exc:
             logger.exception("SSD Sparse KV TP step preparation failed")
@@ -1993,6 +1998,14 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         # reads the persistent tensors.
         if getattr(self, "sparse_kv_spec", SparseKVSpec()).enabled:
             try:
+                if getattr(self, "_aissd_tp_size", 1) > 1:
+                    kwargs["aissd_tp_rows"] = self._prepare_aissd_tp_decode_requests(
+                        metadata,
+                        kwargs.get("request_ids", ()),
+                        kwargs.get("request_query_start_loc", (0,)),
+                        kwargs.get("request_is_prefilling", ()),
+                        kwargs.get("num_tokens", 0),
+                    )
                 self.prepare_sparse_kv_step(forward_context=forward_context, **kwargs)
             except Exception:
                 logger.exception("[sparse-kv-step] prepare failed in start_load_kv")
@@ -4097,6 +4110,62 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         )
         counters.zero_()
 
+    def _prepare_aissd_tp_decode_requests(
+        self,
+        metadata: "LMCacheConnectorMetadata",
+        request_ids: Sequence[str],
+        query_starts: Sequence[int],
+        is_prefilling: Sequence[bool],
+        num_tokens: int,
+    ) -> tuple[tuple[int, int, int], ...]:
+        """Build sparse rows in model batch order from live request metadata."""
+        batch_size = len(request_ids)
+        if (
+            len(query_starts) < batch_size + 1
+            or len(is_prefilling) != batch_size
+            or query_starts[0] != 0
+            or query_starts[batch_size] != num_tokens
+        ):
+            raise RuntimeError("SSD Sparse KV TP received invalid model batch metadata")
+        requests = {request.req_id: request for request in metadata.requests}
+        self._sparse_runtime_requests.clear()
+        rows = []
+        for batch_row, req_id in enumerate(request_ids):
+            request = requests.get(req_id)
+            if (
+                is_prefilling[batch_row]
+                or request is None
+                or request.sparse_lmcache_cached_tokens == 0
+            ):
+                continue
+            prefix = request.sparse_lmcache_cached_tokens
+            query_start = int(query_starts[batch_row])
+            if (
+                req_id not in self._sparse_local_runtime_requests
+                or not 0 <= query_start < num_tokens
+                or query_starts[batch_row + 1] - query_start != 1
+                or not request.sparse_is_decode_phase
+                or request.sparse_decode_step < 0
+                or prefix % self._lmcache_chunk_size
+                or prefix > min(len(request.token_ids), request.slot_mapping.numel())
+            ):
+                raise RuntimeError(
+                    f"SSD Sparse KV TP has invalid decode metadata for request {req_id}"
+                )
+            # Full-load TP restores the external prefix before decode. Each
+            # decode-only step carries the current slot mapping and hash tokens.
+            self._sparse_runtime_requests[req_id] = {
+                "tokens": request.token_ids[:prefix],
+                "token_mask": torch.ones(prefix, dtype=torch.bool),
+                "slot_mapping": request.slot_mapping[:prefix],
+                "lmcache_cached_tokens": prefix,
+                "vllm_cached_tokens": 0,
+                "request_configs": request.request_configs,
+                "dense_fallback_safe": True,
+            }
+            rows.append((batch_row, query_start, request.sparse_decode_step))
+        return tuple(rows)
+
     @_lmcache_nvtx_annotate
     @torch.inference_mode()
     def prepare_sparse_kv_step(
@@ -4110,9 +4179,9 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         This is deliberately a step-level hook called from vLLM's KV connector
         pre_forward path, after start_load_kv() has collected per-request
         token/slot/runtime information but before the model graph runs.  It does
-        not perform Q-aware selection and it does not trigger IO.  A production
-        SparseSSDAttention custom op can consume these stable tensors/handles
-        together with the per-layer Q tensor inside the compiled attention path.
+        not perform Q-aware selection. It prepares candidate file extents when
+        needed so the native selector can consume them with the real per-layer Q.
+        SSD TP publishes only the sparse decode rows of the current model batch.
 
         This replaces the earlier Python attention-hook design, which was not
         production-safe because CUDA graph replay does not re-enter Python on
@@ -4149,6 +4218,8 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         if attn_metadata is None:
             attn_metadata = getattr(forward_context, "attn_metadata", None)
         forward_req_ids = kwargs.get("request_ids")
+        tp_size = getattr(self, "_aissd_tp_size", 1)
+        tp_rank = getattr(self, "_aissd_tp_rank", 0)
 
         req_ids: list[str] = []
         token_lens: list[int] = []
@@ -4178,19 +4249,21 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             max_slots = max(max_slots, int(slot_mapping.numel()))
             slot_row = slot_mapping.to(self.device, dtype=torch.long)
             slot_rows.append(slot_row)
-            selected_blocks = self._build_sparse_selected_blocks_from_slots(
-                slot_mapping=slot_mapping,
-                vllm_cached_tokens=int(runtime.get("vllm_cached_tokens", 0)),
-                lmcache_cached_tokens=int(runtime.get("lmcache_cached_tokens", 0)),
-                top_n_chunks=int(getattr(runtime.get("sparse_spec", spec), "top_n_chunks", getattr(spec, "top_n_chunks", 0))),
-            )
-            selected_block_rows.append(selected_blocks)
-            max_selected_blocks = max(max_selected_blocks, len(selected_blocks))
+            if tp_size == 1:
+                selected_blocks = self._build_sparse_selected_blocks_from_slots(
+                    slot_mapping=slot_mapping,
+                    vllm_cached_tokens=int(runtime.get("vllm_cached_tokens", 0)),
+                    lmcache_cached_tokens=int(runtime.get("lmcache_cached_tokens", 0)),
+                    top_n_chunks=int(getattr(runtime.get("sparse_spec", spec), "top_n_chunks", getattr(spec, "top_n_chunks", 0))),
+                )
+                selected_block_rows.append(selected_blocks)
+                max_selected_blocks = max(max_selected_blocks, len(selected_blocks))
 
         if not req_ids:
             existing_context = getattr(self, "_sparse_current_step_context", None)
             if (
-                getattr(self, "_sparse_active_context_pending", False)
+                tp_size == 1
+                and getattr(self, "_sparse_active_context_pending", False)
                 and existing_context is not None
                 and int(existing_context.get("host_active_reqs", 0) or 0) > 0
                 and bool(local_runtime_requests)
@@ -4321,20 +4394,6 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             backend_name = str(getattr(spec, "sparse_kv_backend", "host"))
             step_context["aissd_selector_backend"] = backend_name
             if backend_name in ("ssd-cpu", "ssd-npu"):
-                tp_size = getattr(self, "_aissd_tp_size", 1)
-                tp_rank = getattr(self, "_aissd_tp_rank", 0)
-                if tp_size > 1:
-                    prefix_tokens = lmcache_cached[0]
-                    if len(req_ids) != 1 or prefix_tokens % self._lmcache_chunk_size:
-                        raise RuntimeError(
-                            "SSD Sparse KV TP requires one request with a "
-                            "chunk-aligned external prefix"
-                        )
-                    step_context.update(
-                        aissd_tp_size=tp_size,
-                        aissd_tp_rank=tp_rank,
-                        aissd_tp_prefix_tokens=prefix_tokens,
-                    )
                 blocks_per_chunk = max(1, cdiv(max(1, int(self._lmcache_chunk_size)), max(1, int(self._block_size))))
                 # Keep the persistent AISSD candidate tensor capacity stable.
                 # AISSD_SPARSE_KV_NPU_CANDIDATE_CAP controls the real candidate
@@ -4345,20 +4404,42 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 # tensor shapes and can perturb CUDA-graph/context behavior.
                 max_candidates = max(1, int(os.environ.get("AISSD_SPARSE_KV_CANDIDATE_TENSOR_CAP", "256")))
                 t_candidate0 = time.perf_counter()
-                try:
-                    aissd_tensors = {}
-                    if tp_rank == 0:
-                        aissd_tensors = self._build_aissd_candidate_tensors_for_step(
-                            req_ids=req_ids,
-                            runtime_items=runtime_items,
-                            max_candidates=max_candidates,
-                            blocks_per_chunk=blocks_per_chunk,
+                if tp_rank == 0:
+                    candidate_key = None
+                    if tp_size > 1:
+                        # The selector reuses only immutable prefixes with
+                        # the same ordered requests and live prefix pages.
+                        candidate_key = tuple(
+                            (
+                                req_id,
+                                tuple(runtime["tokens"]),
+                                tuple(
+                                    local_runtime_requests[req_id]["block_ids"][
+                                        : prefix // self._block_size
+                                    ]
+                                ),
+                            )
+                            for req_id, runtime, prefix in zip(
+                                req_ids, runtime_items, lmcache_cached, strict=True
+                            )
                         )
-                except Exception:
-                    self._aissd_abort_qkpack_sidecar_fd_build()
-                    raise
+                    if tp_size == 1 or candidate_key != step_context.get(
+                        "aissd_tp_candidate_key"
+                    ):
+                        try:
+                            aissd_tensors = self._build_aissd_candidate_tensors_for_step(
+                                req_ids=req_ids,
+                                runtime_items=runtime_items,
+                                max_candidates=max_candidates,
+                                blocks_per_chunk=blocks_per_chunk,
+                            )
+                        except Exception:
+                            self._aissd_abort_qkpack_sidecar_fd_build()
+                            raise
+                        step_context.update(aissd_tensors)
+                        if tp_size > 1:
+                            step_context["aissd_tp_candidate_key"] = candidate_key
                 t_candidate1 = time.perf_counter()
-                step_context.update(aissd_tensors)
                 active_policy = runtime_items[0].get("indexcache_policy") if runtime_items else None
                 if isinstance(active_policy, IndexCachePolicy):
                     step_context["aissd_indexcache_policy_generation"] = int(
@@ -4375,7 +4456,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     )
                 else:
                     step_context["aissd_indexcache_policy_generation"] = -1
-                    candidate_layers = aissd_tensors.get("aissd_candidate_layer_ids")
+                    candidate_layers = step_context.get("aissd_candidate_layer_ids")
                     step_context["aissd_indexcache_full_layers"] = (
                         tuple(int(x) for x in candidate_layers.tolist())
                         if candidate_layers is not None
@@ -4463,7 +4544,22 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         self._publish_sparse_local_metadata(
             step_context, local_runtime_requests
         )
-        if (
+        if tp_size > 1:
+            rows = kwargs["aissd_tp_rows"]
+            if len(rows) != len(req_ids):
+                raise RuntimeError("SSD Sparse KV TP selector rows do not match requests")
+            step_context.update(
+                aissd_tp_size=tp_size,
+                aissd_tp_rank=tp_rank,
+                aissd_tp_batch_rows=tuple(row[0] for row in rows),
+                aissd_tp_query_rows=tuple(row[1] for row in rows),
+                aissd_tp_decode_steps=tuple(row[2] for row in rows),
+                aissd_tp_num_tokens=kwargs.get("num_tokens", 0),
+                aissd_tp_prefix_tokens=tuple(lmcache_cached),
+            )
+            if not rows:
+                step_context.pop("aissd_tp_candidate_key", None)
+        elif (
             forward_req_ids is not None
             and step_context.get("host_sparse_decode_ready")
             and step_context["req_ids"] != list(forward_req_ids)

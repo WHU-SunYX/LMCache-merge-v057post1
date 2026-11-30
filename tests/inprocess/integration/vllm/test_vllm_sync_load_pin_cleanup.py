@@ -12,11 +12,13 @@ import torch
 pytest.importorskip("vllm")
 
 # First Party
+from lmcache.inprocess.integration.vllm import vllm_v1_adapter
 from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
     LMCacheConnectorMetadata,
     LMCacheConnectorV1Impl,
     LoadSpec,
     ReqMeta,
+    SparseKVSpec,
 )
 from lmcache.inprocess.observability import LMCStatsMonitor
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
@@ -56,6 +58,94 @@ class _CPUConnector(LMCacheConnectorV1Impl):
         self.async_loading = loading == "async"
         self.use_layerwise = loading == "layerwise"
         self.enable_blending = False
+
+
+class _TPBatchConnector(_CPUConnector):
+    """Exercise step preparation with CPU tensors and recorded storage calls."""
+
+    def __init__(
+        self, requests: list[ReqMeta], engine: MagicMock, spec: SparseKVSpec
+    ) -> None:
+        super().__init__(requests, engine, "sync")
+        self.sparse_kv_spec = spec
+        self._aissd_tp_size = 2
+        self._aissd_tp_rank = 0
+        self._resident_budget = 0
+        self._block_size = 2
+        self._sparse_max_reqs = 4
+        self._sparse_max_slots = 16
+        self._sparse_max_selected_blocks = 10
+        self._sparse_step_generation = 0
+        self._sparse_current_step_context = None
+
+
+def test_tp_batch_rebuilds_rows_after_requests_leave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed steps preserve the warm row, then rebuild when membership changes."""
+    monkeypatch.setenv("AISSD_SPARSE_KV_LAYER_REUSE", "0")
+    group = MagicMock(world_size=2)
+    monkeypatch.setattr(vllm_v1_adapter, "get_tp_group", lambda: group)
+
+    def gather_status(peers: list, local: tuple, **kwargs) -> None:
+        peers[:] = [local, local]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_status)
+    engine = MagicMock(spec=LMCacheEngine)
+    engine.is_healthy.return_value = True
+    engine.build_sparse_kv_candidate_manifest.return_value = {"chunks": []}
+    spec = SparseKVSpec(
+        enabled=True,
+        enable_sparse_attention=True,
+        sparse_kv_backend="ssd-npu",
+        top_n_chunks=2,
+    )
+    requests = [
+        ReqMeta(
+            req_id=req_id,
+            token_ids=list(range(prefix)),
+            slot_mapping=torch.arange(offset, offset + prefix),
+            sparse_kv_spec=spec,
+            sparse_block_ids=list(range(offset // 2, (offset + prefix) // 2 + 1)),
+            sparse_lmcache_cached_tokens=prefix,
+            sparse_context_token_count=prefix + step,
+            sparse_is_decode_phase=True,
+            sparse_decode_step=step,
+        )
+        for req_id, prefix, offset, step in (("A", 4, 8, 0), ("B", 8, 24, 1))
+    ]
+    connector = _TPBatchConnector(requests, engine, spec)
+
+    def step(ids: list[str], starts: list[int], prefill: list[bool]) -> dict:
+        connector.start_load_kv(
+            MagicMock(attn_metadata=None),
+            request_ids=ids,
+            request_query_start_loc=starts,
+            request_is_prefilling=prefill,
+            num_tokens=starts[-1],
+        )
+        return connector.get_sparse_kv_step_context()
+
+    mixed = step(["B", "cold", "A"], [0, 1, 4, 5], [False, True, False])
+    assert mixed["req_ids"] == ["B", "A"]
+    assert mixed["aissd_tp_batch_rows"] == (0, 2)
+    assert mixed["aissd_tp_query_rows"] == (0, 4)
+    assert mixed["aissd_tp_decode_steps"] == (1, 0)
+    assert mixed["local_token_lens"][:2].tolist() == [2, 1]
+    assert engine.build_sparse_kv_candidate_manifest.call_count == 2
+
+    step(["B", "A"], [0, 1, 2], [False, False])
+    assert engine.build_sparse_kv_candidate_manifest.call_count == 2
+
+    remaining = step(["A"], [0, 1], [False])
+    assert remaining["req_ids"] == ["A"]
+    assert remaining["aissd_tp_prefix_tokens"] == (4,)
+    assert remaining["slot_mapping_table"][0, :4].tolist() == [8, 9, 10, 11]
+    assert remaining["local_token_lens"].tolist() == [1, 0, 0, 0]
+    assert engine.build_sparse_kv_candidate_manifest.call_count == 3
+    drained = step(["cold"], [0, 3], [True])
+    assert drained["host_active_reqs"] == 0
+    assert drained["aissd_tp_query_rows"] == ()
 
 
 @pytest.mark.parametrize("loading", ["sync", "async", "layerwise"])
