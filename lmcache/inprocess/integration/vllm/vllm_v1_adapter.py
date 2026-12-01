@@ -1207,6 +1207,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
     ) -> None:
         self._aissd_tp_size = 1
         self._aissd_tp_rank = 0
+        self._aissd_tp_layer_policy: IndexCachePolicy | None = None
         spec = self.sparse_kv_spec
         parallel = vllm_config.parallel_config
         tp_size = parallel.tensor_parallel_size
@@ -1246,9 +1247,18 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 "kv_role=kv_both, prefix caching disabled, full_load suffix "
                 "prefill, and chunk_size divisible by block_size"
             )
+        if self._aissd_layer_reuse_enabled():
+            strategy = os.environ.get("AISSD_LAYER_REUSE_STRATEGY", "global")
+            if strategy.strip().lower() != "static" or os.environ.get(
+                "AISSD_INDEXCACHE_POLICY_FILE"
+            ):
+                raise ValueError(
+                    "SSD Sparse KV TP layer reuse requires a static AISSD_F_LAYERS "
+                    "policy without AISSD_INDEXCACHE_POLICY_FILE"
+                )
+            self._aissd_tp_layer_policy = self._indexcache_policy_loader.snapshot()
         if (
-            self._aissd_layer_reuse_enabled()
-            or os.environ.get("AISSD_TOKEN_REUSE_STRATEGY", "none").strip().lower()
+            os.environ.get("AISSD_TOKEN_REUSE_STRATEGY", "none").strip().lower()
             != "none"
             or _env_flag("AISSD_TOKEN_REUSE_Q_DRIFT_SHADOW")
             or self._aissd_sparse_extra("aissd_gpu_resident_tokens", 0)
@@ -1257,7 +1267,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             or _env_flag("AISSD_QK_CALIB_DUMP")
         ):
             raise ValueError(
-                "SSD Sparse KV TP requires layer/token reuse, GPU residency, "
+                "SSD Sparse KV TP requires token reuse, GPU residency, "
                 "selector quality tracing, and QK calibration to be disabled"
             )
         if (
@@ -2593,11 +2603,12 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
     ) -> Optional[IndexCachePolicy]:
         """Snapshot a policy once, at request creation.
 
-        Explicit request configuration has highest priority.  A policy file is
-        also request-scoped: updates affect only requests created afterwards.
-        Legacy global mode remains unchanged when no request/file/static policy
-        is configured.
+        A TP group uses one fixed policy on every rank. Otherwise an explicit
+        request configuration takes priority, followed by the request-scoped
+        policy file and the static default.
         """
+        if self._aissd_tp_layer_policy is not None:
+            return self._aissd_tp_layer_policy
         strategy = str(
             os.environ.get("AISSD_LAYER_REUSE_STRATEGY", "global")
         ).strip().lower()
@@ -4161,6 +4172,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 "lmcache_cached_tokens": prefix,
                 "vllm_cached_tokens": 0,
                 "request_configs": request.request_configs,
+                "indexcache_policy": self._aissd_tp_layer_policy,
                 "dense_fallback_safe": True,
             }
             rows.append((batch_row, query_start, request.sparse_decode_step))
@@ -4464,8 +4476,10 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     )
                     step_context["aissd_indexcache_source_layers"] = ()
                     step_context["aissd_indexcache_policy_origin"] = "legacy"
-                step_context["aissd_selector_layer_reuse"] = bool(
-                    self._aissd_layer_reuse_enabled()
+                step_context["aissd_selector_layer_reuse"] = (
+                    self._aissd_tp_layer_policy is not None
+                    if tp_size > 1
+                    else self._aissd_layer_reuse_enabled()
                 )
                 step_context["aissd_selector_done_generation"] = -1
                 step_context["aissd_selector_done_layer"] = ""
@@ -4545,6 +4559,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             step_context, local_runtime_requests
         )
         if tp_size > 1:
+            step_context.pop("aissd_tp_layer_selection", None)
             rows = kwargs["aissd_tp_rows"]
             if len(rows) != len(req_ids):
                 raise RuntimeError("SSD Sparse KV TP selector rows do not match requests")

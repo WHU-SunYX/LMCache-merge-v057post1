@@ -22,6 +22,7 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
 )
 from lmcache.inprocess.observability import LMCStatsMonitor
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+from lmcache.integration.vllm.indexcache_policy import IndexCachePolicy
 
 # Local
 from .test_retrieve_pin_ownership import (  # noqa: F401 -- register shared fixtures
@@ -64,12 +65,18 @@ class _TPBatchConnector(_CPUConnector):
     """Exercise step preparation with CPU tensors and recorded storage calls."""
 
     def __init__(
-        self, requests: list[ReqMeta], engine: MagicMock, spec: SparseKVSpec
+        self,
+        requests: list[ReqMeta],
+        engine: MagicMock,
+        spec: SparseKVSpec,
+        layer_policy: IndexCachePolicy | None,
+        rank: int,
     ) -> None:
         super().__init__(requests, engine, "sync")
         self.sparse_kv_spec = spec
         self._aissd_tp_size = 2
-        self._aissd_tp_rank = 0
+        self._aissd_tp_rank = rank
+        self._aissd_tp_layer_policy = layer_policy
         self._resident_budget = 0
         self._block_size = 2
         self._sparse_max_reqs = 4
@@ -79,11 +86,20 @@ class _TPBatchConnector(_CPUConnector):
         self._sparse_current_step_context = None
 
 
+@pytest.mark.parametrize("reuse_layers", [False, True])
+@pytest.mark.parametrize("rank", [0, 1])
 def test_tp_batch_rebuilds_rows_after_requests_leave(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, reuse_layers: bool, rank: int
 ) -> None:
-    """Mixed steps preserve the warm row, then rebuild when membership changes."""
-    monkeypatch.setenv("AISSD_SPARSE_KV_LAYER_REUSE", "0")
+    """Prepare the candidate layers for each live sparse row in a mixed batch."""
+    monkeypatch.setenv("AISSD_SPARSE_KV_LAYER_REUSE", str(int(reuse_layers)))
+    full_layers = (0, 2) if reuse_layers else (0,)
+    layer_policy = (
+        IndexCachePolicy.from_full_layers(num_layers=4, full_layers=full_layers)
+        if reuse_layers
+        else None
+    )
+    selected_layer_count = len(full_layers) if rank == 0 else 0
     group = MagicMock(world_size=2)
     monkeypatch.setattr(vllm_v1_adapter, "get_tp_group", lambda: group)
 
@@ -114,7 +130,7 @@ def test_tp_batch_rebuilds_rows_after_requests_leave(
         )
         for req_id, prefix, offset, step in (("A", 4, 8, 0), ("B", 8, 24, 1))
     ]
-    connector = _TPBatchConnector(requests, engine, spec)
+    connector = _TPBatchConnector(requests, engine, spec, layer_policy, rank)
 
     def step(ids: list[str], starts: list[int], prefill: list[bool]) -> dict:
         connector.start_load_kv(
@@ -132,17 +148,28 @@ def test_tp_batch_rebuilds_rows_after_requests_leave(
     assert mixed["aissd_tp_query_rows"] == (0, 4)
     assert mixed["aissd_tp_decode_steps"] == (1, 0)
     assert mixed["local_token_lens"][:2].tolist() == [2, 1]
-    assert engine.build_sparse_kv_candidate_manifest.call_count == 2
+    assert mixed["aissd_selector_layer_reuse"] == reuse_layers
+    if reuse_layers:
+        assert mixed["aissd_indexcache_source_layers"] == (0, 0, 2, 2)
+        if rank == 0:
+            assert mixed["aissd_candidate_layer_ids"].tolist() == [0, 2]
+    assert engine.build_sparse_kv_candidate_manifest.call_count == (
+        2 * selected_layer_count
+    )
 
     step(["B", "A"], [0, 1, 2], [False, False])
-    assert engine.build_sparse_kv_candidate_manifest.call_count == 2
+    assert engine.build_sparse_kv_candidate_manifest.call_count == (
+        2 * selected_layer_count
+    )
 
     remaining = step(["A"], [0, 1], [False])
     assert remaining["req_ids"] == ["A"]
     assert remaining["aissd_tp_prefix_tokens"] == (4,)
     assert remaining["slot_mapping_table"][0, :4].tolist() == [8, 9, 10, 11]
     assert remaining["local_token_lens"].tolist() == [1, 0, 0, 0]
-    assert engine.build_sparse_kv_candidate_manifest.call_count == 3
+    assert engine.build_sparse_kv_candidate_manifest.call_count == (
+        3 * selected_layer_count
+    )
     drained = step(["cold"], [0, 3], [True])
     assert drained["host_active_reqs"] == 0
     assert drained["aissd_tp_query_rows"] == ()
