@@ -1257,17 +1257,18 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     "policy without AISSD_INDEXCACHE_POLICY_FILE"
                 )
             self._aissd_tp_layer_policy = self._indexcache_policy_loader.snapshot()
+        token_strategy = os.environ.get("AISSD_TOKEN_REUSE_STRATEGY", "none")
+        if token_strategy.strip().lower() not in ("none", "q_drift", "q-drift", "qdrift"):
+            raise ValueError("SSD Sparse KV TP token reuse supports only q_drift")
         if (
-            os.environ.get("AISSD_TOKEN_REUSE_STRATEGY", "none").strip().lower()
-            != "none"
-            or _env_flag("AISSD_TOKEN_REUSE_Q_DRIFT_SHADOW")
+            _env_flag("AISSD_TOKEN_REUSE_Q_DRIFT_SHADOW")
             or self._aissd_sparse_extra("aissd_gpu_resident_tokens", 0)
             not in (0, "0")
             or _env_flag("AISSD_SELECTOR_QUALITY_TRACE")
             or _env_flag("AISSD_QK_CALIB_DUMP")
         ):
             raise ValueError(
-                "SSD Sparse KV TP requires token reuse, GPU residency, "
+                "SSD Sparse KV TP requires Q-drift shadow mode, GPU residency, "
                 "selector quality tracing, and QK calibration to be disabled"
             )
         if (
@@ -4193,7 +4194,8 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         token/slot/runtime information but before the model graph runs.  It does
         not perform Q-aware selection. It prepares candidate file extents when
         needed so the native selector can consume them with the real per-layer Q.
-        SSD TP publishes only the sparse decode rows of the current model batch.
+        SSD TP publishes only the sparse decode rows of the current model batch
+        and drops token anchors for requests that have left those rows.
 
         This replaces the earlier Python attention-hook design, which was not
         production-safe because CUDA graph replay does not re-enter Python on
@@ -4560,6 +4562,12 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         )
         if tp_size > 1:
             step_context.pop("aissd_tp_layer_selection", None)
+            anchors = step_context.get("aissd_tp_token_anchors")
+            if anchors:
+                active_ids = set(req_ids)
+                for key in tuple(anchors):
+                    if key[0] not in active_ids:
+                        del anchors[key]
             rows = kwargs["aissd_tp_rows"]
             if len(rows) != len(req_ids):
                 raise RuntimeError("SSD Sparse KV TP selector rows do not match requests")

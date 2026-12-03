@@ -157,13 +157,17 @@ def test_tp_batch_rebuilds_rows_after_requests_leave(
         2 * selected_layer_count
     )
 
-    step(["B", "A"], [0, 1, 2], [False, False])
+    anchors = {("B", 0): object(), ("A", 0): object()}
+    mixed["aissd_tp_token_anchors"] = dict(anchors)
+    both = step(["B", "A"], [0, 1, 2], [False, False])
+    assert both["aissd_tp_token_anchors"] == anchors
     assert engine.build_sparse_kv_candidate_manifest.call_count == (
         2 * selected_layer_count
     )
 
     remaining = step(["A"], [0, 1], [False])
     assert remaining["req_ids"] == ["A"]
+    assert remaining["aissd_tp_token_anchors"] == {("A", 0): anchors["A", 0]}
     assert remaining["aissd_tp_prefix_tokens"] == (4,)
     assert remaining["slot_mapping_table"][0, :4].tolist() == [8, 9, 10, 11]
     assert remaining["local_token_lens"].tolist() == [1, 0, 0, 0]
@@ -172,6 +176,7 @@ def test_tp_batch_rebuilds_rows_after_requests_leave(
     )
     drained = step(["cold"], [0, 3], [True])
     assert drained["host_active_reqs"] == 0
+    assert not drained["aissd_tp_token_anchors"]
     assert drained["aissd_tp_query_rows"] == ()
 
 
