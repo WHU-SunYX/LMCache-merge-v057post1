@@ -161,3 +161,4 @@ docs/source/locale/**/*.mo
 # CodeBuddy
 .codebuddy
 .venv-test/
+/docs/design/integration/vllm/gpu-resident-kv.md

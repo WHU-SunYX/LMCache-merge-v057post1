@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""First GPU-residency implementation: eager, synchronous and single GPU."""
+"""Archive acknowledgements and local KV hot pages for eager GPU residency."""
 
+# Standard
 from dataclasses import dataclass, field
+from typing import Any
 import ctypes
 import os
 import re
 import time
 
+# Third Party
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 from vllm.logger import init_logger
 
+# First Party
 from lmcache.integration.vllm.aissd_page_access import page_major
 from lmcache.integration.vllm.resident_cache import LayerLRU, layer_read_layout, wait_for_archive
 
@@ -18,17 +23,35 @@ logger = init_logger(__name__)
 
 @dataclass
 class ResidentWorkerMetadata(KVConnectorWorkerMetadata):
-    aissd_resident_ready_prefixes: dict[str, int] = field(default_factory=dict)
+    """Prefix acknowledgements from the ranks represented by this output."""
 
-    def aggregate(self, other):
-        if not isinstance(other, ResidentWorkerMetadata):
+    ready_prefixes: dict[str, int] = field(default_factory=dict)
+    ranks: frozenset[int] = frozenset({0})
+    tp_size: int = 1
+
+    @property
+    def aissd_resident_ready_prefixes(self) -> dict[str, int]:
+        """Return prefixes confirmed at the same boundary by every TP rank."""
+        if self.ranks == frozenset(range(self.tp_size)):
+            return self.ready_prefixes
+        return {}
+
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "ResidentWorkerMetadata":
+        """Intersect the ready prefixes and accumulate distinct rank acknowledgements."""
+        if (
+            not isinstance(other, ResidentWorkerMetadata)
+            or other.tp_size != self.tp_size
+        ):
             raise TypeError("Incompatible resident worker metadata")
-        # Readiness requires every worker, even though v1 admits one worker only.
-        self.aissd_resident_ready_prefixes = {
-            req: prefix for req, prefix in self.aissd_resident_ready_prefixes.items()
-            if other.aissd_resident_ready_prefixes.get(req) == prefix
-        }
-        return self
+        return ResidentWorkerMetadata(
+            {
+                req: prefix
+                for req, prefix in self.ready_prefixes.items()
+                if other.ready_prefixes.get(req) == prefix
+            },
+            self.ranks | other.ranks,
+            self.tp_size,
+        )
 
 
 class ResidentConnectorMixin:
@@ -57,6 +80,8 @@ class ResidentConnectorMixin:
         coarse_mode = str(extra.get("lmcache.aissd_gpu_coarse_mode",
                                    os.environ.get("AISSD_GPU_COARSE_MODE", "off"))).strip().lower()
         if coarse_mode != "off":
+            if self._resident_budget and self._aissd_tp_size > 1:
+                raise ValueError("GPU residency with TP requires GPU coarse mode off")
             from lmcache.integration.vllm.gpu_coarse_selector import CoarseOptions, GpuCoarseSelector
             options = CoarseOptions.from_extra(extra, chunk, self.sparse_kv_spec.top_n_chunks)
             if not self._resident_budget:
@@ -98,8 +123,14 @@ class ResidentConnectorMixin:
             if self._resident_prefill_prefetch:
                 logger.info("[aissd-prefill-prefetch-config] enabled=1 lookahead_layers=1 "
                             "buffers=2 io_workers=1 reader=blocking_gds_worker")
-        logger.info("[aissd-resident] enabled budget_tokens=%d chunk=%d eager_single_request=1",
-                    self._resident_budget, chunk)
+        logger.info(
+            "[aissd-resident] enabled budget_tokens=%d chunk=%d "
+            "eager_single_request=%d tp_size=%d",
+            self._resident_budget,
+            chunk,
+            int(self._vllm_config.scheduler_config.max_num_seqs == 1),
+            self._aissd_tp_size,
+        )
         if self._resident_page_access == "batched":
             logger.info("[aissd-resident-page-access] mode=batched")
         if self._gpu_coarse is not None:
@@ -155,10 +186,12 @@ class ResidentConnectorMixin:
                 req.sparse_context_token_count = computed[req.req_id]
                 req.sparse_is_decode_phase = True
                 req.save_spec.can_save = False
+                if self._aissd_tp_size > 1:
+                    req.load_spec = None
             elif len(tracker.token_ids) >= tracker.prompt_len:
-                # Preserve the phase-1 warm-prefix boundary. On a cold request,
-                # archive the complete prompt chunks, leaving the partial tail local.
-                prefix = tracker.num_lmcache_cached_tokens or (tracker.prompt_len // self._lmcache_chunk_size * self._lmcache_chunk_size)
+                prefix = tracker.prompt_len // self._lmcache_chunk_size * self._lmcache_chunk_size
+                if self._aissd_tp_size == 1:
+                    prefix = tracker.num_lmcache_cached_tokens or prefix
                 if prefix:
                     if prefix % self._lmcache_chunk_size:
                         raise ValueError("Resident prefix hit must be chunk-aligned")
@@ -537,8 +570,11 @@ class ResidentConnectorMixin:
                                 req_id, summary.num_chunks, len(summary.layers),
                                 self._gpu_coarse.options.algorithm, self._gpu_coarse.options.segments,
                                 summary.nbytes, (time.perf_counter() - build_started) * 1000)
-                logger.info("[aissd-resident-archive] req=%s prefix_tokens=%d chunks=%d committed=1",
-                            req_id, source["prefix_tokens"], expected)
+                logger.info(
+                    "[aissd-resident-archive] req=%s prefix_tokens=%d chunks=%d "
+                    "committed=1 rank=%d",
+                    req_id, source["prefix_tokens"], expected, self._aissd_tp_rank,
+                )
                 if tail_kv:
                     logger.info(
                         "[aissd-resident-tail] req=%s token=%d layers=%d host_bytes=%d preserved=1",
@@ -574,7 +610,9 @@ class ResidentConnectorMixin:
                             stats["read_ops"], stats["read_bytes"], stats["io_ms"],
                             stats["host_wait_ms"], stats["first_layer_wait_ms"],
                             stats["reuse_wait_ms"], stats["workspace_bytes"], stats["wall_ms"])
-        return ResidentWorkerMetadata(ready)
+        return ResidentWorkerMetadata(
+            ready, frozenset({self._aissd_tp_rank}), self._aissd_tp_size
+        )
 
     def _resident_start_step(self, metadata):
         if not self._resident_budget:
@@ -610,7 +648,8 @@ class ResidentConnectorMixin:
             context.pop("aissd_gpu_coarse_required", None)
             context["aissd_resident_active"] = False
         for req_id, state in self._resident_current.items():
-            if req_id not in self._resident_archives:
+            archive = self._resident_archives.get(req_id)
+            if archive is None or archive["prefix_tokens"] != state["prefix_tokens"]:
                 raise RuntimeError("Resident release occurred before worker archive readiness")
             per_chunk = self._lmcache_chunk_size // self._block_size
             capacity = len(state["hot_block_ids"]) // per_chunk
@@ -627,8 +666,7 @@ class ResidentConnectorMixin:
                 cache.resize(capacity)
             worker["step"] += 1
             worker["step_stats"] = {"hits": 0, "misses": 0, "load_bytes": 0, "evictions": 0}
-            if not worker["context_built"]:
-                archive = self._resident_archives[req_id]
+            if self._aissd_tp_size == 1 and not worker["context_built"]:
                 n = state["prefix_tokens"]
                 # Candidate tables encode null placeholders. The selector's
                 # raw chunk IDs are resolved to real hot pages before Attention.
@@ -644,6 +682,8 @@ class ResidentConnectorMixin:
 
     def _resident_publish_context(self, context):
         if self._resident_budget and self._resident_current:
+            if self._aissd_tp_size > 1 and not context["host_sparse_decode_ready"]:
+                raise RuntimeError("Resident TP decode has no usable sparse metadata")
             context["aissd_resident_active"] = True
             context["aissd_resident_loader"] = self._resident_resolve_layer
             context["dense_fallback_safe"] = False
@@ -717,40 +757,100 @@ class ResidentConnectorMixin:
         stream.synchronize()
         return 2 * size
 
-    def _resident_resolve_layer(self, context, layer, kv_cache):
-        import torch
+    def _resident_resolve_layer(
+        self,
+        context: dict[str, Any],
+        layer: int,
+        kv_cache: torch.Tensor,
+        starts_by_request: list[list[int]] | None = None,
+    ) -> None:
+        """Resolve selected logical chunks into local pages in sparse row order."""
         if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("Resident KV refill cannot execute inside CUDA graph capture")
-        if len(self._resident_current) != 1 or not 0 <= layer < self.num_layers:
+            raise RuntimeError(
+                "Resident KV refill cannot execute inside CUDA graph capture"
+            )
+        req_ids = context["req_ids"]
+        if (
+            len(req_ids) != len(self._resident_current)
+            or set(req_ids) != self._resident_current.keys()
+            or not 0 <= layer < self.num_layers
+        ):
             raise RuntimeError("Invalid resident request/layer dispatch")
-        req_id, state = next(iter(self._resident_current.items()))
-        worker = self._resident_worker[req_id]
-        archive = self._resident_archives[req_id]
+        if starts_by_request is None:
+            if len(req_ids) != 1:
+                raise RuntimeError("Native resident selection requires one request")
+            starts_by_request = [self._resident_native_chunk_starts(context)]
+
+        started = time.perf_counter()
+        load_bytes = misses = 0
+        context["selected_ready_flags"][: len(req_ids)].zero_()
+        for row, (req_id, starts) in enumerate(
+            zip(req_ids, starts_by_request, strict=True)
+        ):
+            stats = self._resident_refill_row(
+                context, row, req_id, starts, layer, kv_cache
+            )
+            load_bytes += stats["load_bytes"]
+            misses += stats["misses"]
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        context["sparse_selected_load_bytes"] = load_bytes
+        context["sparse_selected_loaded_chunks"] = misses
+        context["sparse_selected_load_ms"] = elapsed_ms
+        context["sparse_selected_load_wall_ms"] = elapsed_ms
+
+    def _resident_native_chunk_starts(self, context: dict[str, Any]) -> list[int]:
+        """Translate the single-GPU selector's candidate IDs into token starts."""
         selected_count = int(context["aissd_rpc_selected_chunk_lens"][0])
-        selected_ids = context["aissd_rpc_selected_chunk_ids"][0, :selected_count].tolist()
+        selected_ids = context["aissd_rpc_selected_chunk_ids"][
+            0, :selected_count
+        ].tolist()
         if not 0 < selected_count <= self.sparse_kv_spec.top_n_chunks:
             raise RuntimeError("Resident selector returned an invalid selected count")
-        # IDs returned by the native selector are positions AFTER candidate
-        # capping/reordering, not raw logical chunk numbers. Decode their ranges
-        # from this layer's candidate table; do not assume index == chunk ID.
         candidate_ids = context["aissd_candidate_chunk_ids"][0].tolist()
         starts = context["aissd_candidate_token_start"][0].tolist()
         ends = context["aissd_candidate_token_end"][0].tolist()
         candidate_count = int(context["aissd_candidate_count"][0])
-        ranges = {int(candidate_ids[i]): (int(starts[i]), int(ends[i])) for i in range(candidate_count)}
-        logical = []
+        ranges = {
+            int(candidate_ids[i]): (int(starts[i]), int(ends[i]))
+            for i in range(candidate_count)
+        }
+        selected_starts = []
         for selected in selected_ids:
             if selected not in ranges:
                 raise RuntimeError("Resident selector returned an unknown candidate ID")
             start, end = ranges[selected]
-            if start % self._lmcache_chunk_size or end - start != self._lmcache_chunk_size:
-                raise RuntimeError("Resident candidate is not one complete source chunk")
-            logical.append(start // self._lmcache_chunk_size)
+            if end - start != self._lmcache_chunk_size:
+                raise RuntimeError(
+                    "Resident candidate is not one complete source chunk"
+                )
+            selected_starts.append(start)
+        return selected_starts
+
+    def _resident_refill_row(
+        self,
+        context: dict[str, Any],
+        row: int,
+        req_id: str,
+        starts: list[int],
+        layer: int,
+        kv_cache: torch.Tensor,
+    ) -> dict[str, int]:
+        """Refill this rank's selected K/V planes and publish the row's FA view."""
+        state = self._resident_current[req_id]
+        worker = self._resident_worker[req_id]
+        archive = self._resident_archives[req_id]
+        chunk_size = self._lmcache_chunk_size
+        if not 0 < len(starts) <= self.sparse_kv_spec.top_n_chunks or any(
+            start < 0 or start % chunk_size for start in starts
+        ):
+            raise RuntimeError("Resident selector returned invalid logical chunks")
+        logical = [start // chunk_size for start in starts]
         if any(chunk not in archive["raw"] for chunk in logical):
-            raise RuntimeError("Selected resident chunk is absent from the committed SSD archive")
-        per_chunk = self._lmcache_chunk_size // self._block_size
+            raise RuntimeError(
+                "Selected resident chunk is absent from the committed SSD archive"
+            )
+        per_chunk = chunk_size // self._block_size
         hot = state["hot_block_ids"]
-        context["selected_ready_flags"][0] = 0
         batched = getattr(self, "_resident_page_access", "legacy") == "batched"
         page_indices = None
 
@@ -762,62 +862,102 @@ class ResidentConnectorMixin:
             if batched:
                 if page_indices is None:
                     from lmcache.integration.vllm.aissd_page_access import (
-                        make_page_index, page_major,
+                        make_page_index,
+                        page_major,
                     )
-                    paged = page_major(kv_cache, self._block_size,
-                                       self._sparse_num_kv_heads, self._sparse_head_size)
+
+                    paged = page_major(
+                        kv_cache,
+                        self._block_size,
+                        self._sparse_num_kv_heads,
+                        self._sparse_head_size,
+                    )
                     identity = (tuple(hot), paged.shape[0], kv_cache.device)
                     entry = worker.get("batched_page_index")
                     if entry is None or entry[0] != identity:
-                        entry = (identity, make_page_index(
-                            hot, paged.shape[0], kv_cache.device,
-                            expected=worker["layers"][layer].capacity * per_chunk))
+                        entry = (
+                            identity,
+                            make_page_index(
+                                hot,
+                                paged.shape[0],
+                                kv_cache.device,
+                                expected=worker["layers"][layer].capacity * per_chunk,
+                            ),
+                        )
                         worker["batched_page_index"] = entry
                     page_indices = entry[1]
                 kwargs["page_indices"] = page_indices[start:end]
             loaded = self._resident_read_layer(
-                archive["backend"], archive["raw"][chunk], layer, kv_cache, blocks,
-                **kwargs)
-            self._resident_restore_recomputed_tail(archive, chunk, layer, kv_cache, blocks)
+                archive["backend"],
+                archive["raw"][chunk],
+                layer,
+                kv_cache,
+                blocks,
+                **kwargs,
+            )
+            self._resident_restore_recomputed_tail(
+                archive, chunk, layer, kv_cache, blocks
+            )
             return loaded
-        t0 = time.perf_counter()
+
         resolved, stats = worker["layers"][layer].resolve(logical, load)
-        remote = [b for _, slot in resolved for b in hot[slot * per_chunk:(slot + 1) * per_chunk]]
-        local_count = int(context["local_block_lens"][0].item())
-        local_tokens = int(context["local_token_lens"][0].item())
-        local = context["local_block_table"][0, :local_count].tolist()
+        remote = [
+            b
+            for _, slot in resolved
+            for b in hot[slot * per_chunk : (slot + 1) * per_chunk]
+        ]
+        local_count = int(context["local_block_lens"][row].item())
+        local_tokens = int(context["local_token_lens"][row].item())
+        local = context["local_block_table"][row, :local_count].tolist()
         if any(b == 0 for b in remote + local) or set(remote) & set(local):
-            raise RuntimeError("Resident selected/local GPU pages alias or contain null blocks")
+            raise RuntimeError(
+                "Resident selected/local GPU pages alias or contain null blocks"
+            )
         composed = remote + local
         if len(composed) > context["fa_block_table"].shape[1]:
             raise RuntimeError("Resident attention metadata capacity exceeded")
         ids = torch.tensor(composed, dtype=torch.int32, device=kv_cache.device)
-        context["selected_block_table"][0].fill_(-1)
-        context["selected_block_table"][0, :len(remote)].copy_(ids[:len(remote)])
-        context["selected_block_lens"][0] = len(remote)
-        context["fa_block_table"][0].zero_()
-        context["fa_block_table"][0, :len(composed)].copy_(ids)
-        context["fa_block_lens"][0] = len(composed)
-        context["fa_seq_lens"][0] = len(remote) * self._block_size + local_tokens
-        context["selected_ready_flags"][0] = 1
-        context["sparse_selected_load_bytes"] = stats["load_bytes"]
-        context["sparse_selected_loaded_chunks"] = stats["misses"]
-        context["sparse_selected_load_ms"] = (time.perf_counter() - t0) * 1000
+        context["selected_block_table"][row].fill_(-1)
+        context["selected_block_table"][row, : len(remote)].copy_(ids[: len(remote)])
+        context["selected_block_lens"][row] = len(remote)
+        context["fa_block_table"][row].zero_()
+        context["fa_block_table"][row, : len(composed)].copy_(ids)
+        context["fa_block_lens"][row] = len(composed)
+        context["fa_seq_lens"][row] = len(remote) * self._block_size + local_tokens
+        context["selected_ready_flags"][row] = 1
         for name, value in stats.items():
             worker["step_stats"][name] += value
             worker["totals"][name] += value
         if layer == self.num_layers - 1:
-            block_bytes = 2 * self.num_layers * self._block_size * self._sparse_num_kv_heads * self._sparse_head_size * 2
+            block_bytes = (
+                2
+                * self.num_layers
+                * self._block_size
+                * self._sparse_num_kv_heads
+                * self._sparse_head_size
+                * 2
+            )
             logger.info(
                 "[aissd-resident-step] req=%s step=%d epoch=%d budget_tokens=%d "
                 "owned_blocks=%d owned_kv_bytes=%d released_blocks=%d pool_free_blocks=%d "
                 "layer_chunk_hits=%d layer_chunk_misses=%d gds_read_bytes=%d evictions=%d "
-                "scratch_bytes=%d cumulative_gds_read_bytes=%d",
-                req_id, worker["step"], state["epoch"], state["budget_tokens"],
-                state["owned_blocks"], state["owned_blocks"] * block_bytes,
-                state["released_blocks"], state["pool_free_blocks"],
-                worker["step_stats"]["hits"], worker["step_stats"]["misses"],
-                worker["step_stats"]["load_bytes"], worker["step_stats"]["evictions"],
-                0 if self._resident_scratch is None else self._resident_scratch.numel() * 2,
+                "scratch_bytes=%d cumulative_gds_read_bytes=%d rank=%d",
+                req_id,
+                worker["step"],
+                state["epoch"],
+                state["budget_tokens"],
+                state["owned_blocks"],
+                state["owned_blocks"] * block_bytes,
+                state["released_blocks"],
+                state["pool_free_blocks"],
+                worker["step_stats"]["hits"],
+                worker["step_stats"]["misses"],
+                worker["step_stats"]["load_bytes"],
+                worker["step_stats"]["evictions"],
+                0
+                if self._resident_scratch is None
+                else self._resident_scratch.numel() * 2,
                 worker["totals"]["load_bytes"],
+                self._aissd_tp_rank,
             )
+        return stats

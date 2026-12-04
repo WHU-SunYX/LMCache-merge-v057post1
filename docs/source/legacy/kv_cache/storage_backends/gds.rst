@@ -311,3 +311,17 @@ backends are ``cufile`` (NVIDIA cuFile) and ``hipfile`` (AMD hipFile):
     gds_backend: "cufile"   # or "hipfile"
 
 Note that under this mode it would still use CUDA APIs to map and do operations the pre-registered GPU memory.
+
+AI-SSD GPU-resident KV with tensor parallelism
+---------------------------------------------
+
+The AI-SSD vLLM integration supports a per-request Decode KV budget with
+``lmcache.aissd_gpu_resident_tokens`` in ``kv_connector_extra_config``.
+Use one TP group with BF16 KV, an SSD sparse selector, synchronous eager
+execution, disabled vLLM prefix caching, and legacy full-load prefill.
+Keep GPU coarse selection and SSD Layer/Token reuse disabled for Part 1.
+
+Every rank confirms its archive at the same prompt boundary before vLLM
+recycles prefix pages. Each worker reads its own selected K/V shards into its
+hot pages. Plan the KV pool for the full legacy prefill and the resident Decode
+requests that can overlap with it.

@@ -1262,13 +1262,11 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             raise ValueError("SSD Sparse KV TP token reuse supports only q_drift")
         if (
             _env_flag("AISSD_TOKEN_REUSE_Q_DRIFT_SHADOW")
-            or self._aissd_sparse_extra("aissd_gpu_resident_tokens", 0)
-            not in (0, "0")
             or _env_flag("AISSD_SELECTOR_QUALITY_TRACE")
             or _env_flag("AISSD_QK_CALIB_DUMP")
         ):
             raise ValueError(
-                "SSD Sparse KV TP requires Q-drift shadow mode, GPU residency, "
+                "SSD Sparse KV TP requires Q-drift shadow mode, "
                 "selector quality tracing, and QK calibration to be disabled"
             )
         if (
@@ -1533,6 +1531,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 ctx.get("aissd_tp_query_rows", ()),
                 ctx.get("aissd_tp_decode_steps", ()),
                 ctx.get("aissd_tp_prefix_tokens", ()),
+                ctx.get("aissd_resident_active", False),
             )
         except Exception as exc:
             logger.exception("SSD Sparse KV TP step preparation failed")
@@ -4140,6 +4139,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         ):
             raise RuntimeError("SSD Sparse KV TP received invalid model batch metadata")
         requests = {request.req_id: request for request in metadata.requests}
+        resident = self._resident_current if self._resident_budget else None
         self._sparse_runtime_requests.clear()
         rows = []
         for batch_row, req_id in enumerate(request_ids):
@@ -4148,6 +4148,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 is_prefilling[batch_row]
                 or request is None
                 or request.sparse_lmcache_cached_tokens == 0
+                or (resident is not None and req_id not in resident)
             ):
                 continue
             prefix = request.sparse_lmcache_cached_tokens
@@ -4164,19 +4165,24 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 raise RuntimeError(
                     f"SSD Sparse KV TP has invalid decode metadata for request {req_id}"
                 )
-            # Full-load TP restores the external prefix before decode. Each
-            # decode-only step carries the current slot mapping and hash tokens.
+            slots = request.slot_mapping[:prefix]
+            if resident is not None:
+                # The selector uses logical ranges and SSD extents. The native
+                # op's provisional null pages are replaced by the rank's refill.
+                slots = torch.zeros_like(slots)
             self._sparse_runtime_requests[req_id] = {
                 "tokens": request.token_ids[:prefix],
                 "token_mask": torch.ones(prefix, dtype=torch.bool),
-                "slot_mapping": request.slot_mapping[:prefix],
+                "slot_mapping": slots,
                 "lmcache_cached_tokens": prefix,
                 "vllm_cached_tokens": 0,
                 "request_configs": request.request_configs,
                 "indexcache_policy": self._aissd_tp_layer_policy,
-                "dense_fallback_safe": True,
+                "dense_fallback_safe": resident is None,
             }
             rows.append((batch_row, query_start, request.sparse_decode_step))
+        if resident is not None and resident.keys() != self._sparse_runtime_requests.keys():
+            raise RuntimeError("A request with retired KV pages is missing its TP decode row")
         return tuple(rows)
 
     @_lmcache_nvtx_annotate

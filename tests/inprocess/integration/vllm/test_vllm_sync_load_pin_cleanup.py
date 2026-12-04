@@ -22,6 +22,7 @@ from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
 )
 from lmcache.inprocess.observability import LMCStatsMonitor
 from lmcache.inprocess.v1.cache_engine import LMCacheEngine
+from lmcache.integration.vllm.aissd_resident import ResidentWorkerMetadata
 from lmcache.integration.vllm.indexcache_policy import IndexCachePolicy
 
 # Local
@@ -178,6 +179,117 @@ def test_tp_batch_rebuilds_rows_after_requests_leave(
     assert drained["host_active_reqs"] == 0
     assert not drained["aissd_tp_token_anchors"]
     assert drained["aissd_tp_query_rows"] == ()
+
+
+def test_tp_resident_ack_requires_all_distinct_ranks() -> None:
+    ready = {"complete": 8, "mismatch": 8, "missing": 8}
+    first = ResidentWorkerMetadata(ready, frozenset({0}), 4)
+    second = ResidentWorkerMetadata(ready, frozenset({1}), 4)
+    third = ResidentWorkerMetadata(
+        {"complete": 8, "mismatch": 4, "missing": 8}, frozenset({2}), 4
+    )
+    last = ResidentWorkerMetadata({"complete": 8, "mismatch": 8}, frozenset({3}), 4)
+    partial = first.aggregate(second).aggregate(third)
+    assert partial.aissd_resident_ready_prefixes == {}
+    assert partial.aggregate(first).aissd_resident_ready_prefixes == {}
+    assert partial.aggregate(last).aissd_resident_ready_prefixes == {"complete": 8}
+    assert ResidentWorkerMetadata(ready).aissd_resident_ready_prefixes == ready
+
+
+@torch.inference_mode()
+def test_tp_resident_refill_follows_sparse_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _MemoryResidentConnector(_TPBatchConnector):
+        def _resident_read_layer(
+            self, backend, manifest, layer, kv_cache, block_ids, **kwargs
+        ) -> int:
+            kv_cache[block_ids] = manifest["value"] + layer
+            return len(block_ids) * kv_cache.element_size()
+
+    group = MagicMock(world_size=4)
+    monkeypatch.setattr(vllm_v1_adapter, "get_tp_group", lambda: group)
+
+    def gather_status(peers: list, local: tuple, **kwargs) -> None:
+        peers[:] = [local] * 4
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather_status)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    spec = SparseKVSpec(
+        enabled=True,
+        enable_sparse_attention=True,
+        sparse_kv_backend="ssd-npu",
+        top_n_chunks=1,
+    )
+    requests = [
+        ReqMeta(
+            req_id=req_id,
+            token_ids=list(range(8)),
+            slot_mapping=torch.zeros(8, dtype=torch.long),
+            sparse_kv_spec=spec,
+            sparse_block_ids=[0, 0, 0, 0, tail],
+            sparse_lmcache_cached_tokens=8,
+            sparse_context_token_count=8,
+            sparse_is_decode_phase=True,
+            sparse_decode_step=0,
+        )
+        for req_id, tail in (("A", 9), ("B", 10))
+    ]
+    engine = MagicMock(spec=LMCacheEngine)
+    engine.is_healthy.return_value = True
+    connector = _MemoryResidentConnector(requests, engine, spec, None, rank=3)
+    connector._aissd_tp_size = 4
+    connector._resident_budget = 8
+    connector._resident_prefill_prefetch = False
+    connector._resident_worker = {}
+    connector.num_layers = 2
+    connector._resident_archives = {
+        req: {
+            "prefix_tokens": 8,
+            "backend": None,
+            "raw": {0: {"value": value}, 1: {"value": value + 1}},
+        }
+        for req, value in (("A", 10), ("B", 20))
+    }
+    metadata = connector._parent._get_connector_metadata()
+    metadata.aissd_resident_states = {
+        req: {
+            "epoch": 1,
+            "prefix_tokens": 8,
+            "hot_block_ids": pages,
+            "bootstrap": False,
+        }
+        for req, pages in (("A", [5, 6]), ("B", [7, 8]))
+    }
+
+    def load(ids: list[str], starts: list[int], prefill: list[bool]) -> dict:
+        connector.start_load_kv(
+            MagicMock(attn_metadata=None),
+            request_ids=ids,
+            request_query_start_loc=starts,
+            request_is_prefilling=prefill,
+            num_tokens=starts[-1],
+        )
+        return connector.get_sparse_kv_step_context()
+
+    context = load(["B", "cold", "A"], [0, 1, 4, 5], [False, True, False])
+    assert context["req_ids"] == ["B", "A"]
+    assert context["aissd_tp_batch_rows"] == (0, 2)
+    assert not context["dense_fallback_safe"]
+    cache = torch.zeros(16, dtype=torch.bfloat16)
+    context["aissd_resident_loader"](context, 0, cache, [[4], [0]])
+    assert context["fa_block_table"][:2, :3].tolist() == [[7, 8, 10], [5, 6, 9]]
+    assert cache[[5, 6, 7, 8]].tolist() == [10, 10, 21, 21]
+    assert context["sparse_selected_loaded_chunks"] == 2
+
+    metadata.aissd_resident_states.pop("B")
+    metadata.aissd_resident_reset_ids = {"B"}
+    context = load(["A"], [0, 1], [False])
+    context["aissd_resident_loader"](context, 0, cache, [[0]])
+    assert context["fa_block_table"][0, :3].tolist() == [5, 6, 9]
+    assert context["selected_ready_flags"].tolist() == [1, 0, 0, 0]
+    assert context["sparse_selected_loaded_chunks"] == 0
 
 
 @pytest.mark.parametrize("loading", ["sync", "async", "layerwise"])
