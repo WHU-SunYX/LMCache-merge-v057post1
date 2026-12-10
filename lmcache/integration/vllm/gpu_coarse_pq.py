@@ -15,8 +15,13 @@ import random
 import re
 import sys
 import time
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING
 
 from lmcache.integration.vllm.aissd_page_access import page_major
+
+if TYPE_CHECKING:
+    import torch
 
 ALGORITHM = "pq_codebook_lookup_topm"
 CAPTURE_SCHEMA = "aissd-gpu-coarse-diagnostic-v1"
@@ -93,8 +98,8 @@ def train_numpy(training, subspaces=4, codewords=256, iterations=8):
     return books
 
 
-def train_torch(training, subspaces=4, codewords=256, iterations=8):
-    """Same bounded Lloyd implementation on the selected Torch device."""
+def train_torch(training, subspaces=4, codewords=256, iterations=8, *, head_offset: int = 0):
+    """Train per-head codebooks, seeding heads by their global KV head index."""
     import torch
     tokens, heads, dim = training.shape
     validate_parameters(dim, subspaces, codewords, iterations, max(codewords, tokens))
@@ -104,7 +109,11 @@ def train_torch(training, subspaces=4, codewords=256, iterations=8):
     for h in range(heads):
         for part in range(subspaces):
             data = training[:, h, part * width:(part + 1) * width].float().contiguous()
-            seeds = torch.tensor(_seed_indices(tokens, words, h, part), dtype=torch.long, device=data.device)
+            seeds = torch.tensor(
+                _seed_indices(tokens, words, head_offset + h, part),
+                dtype=torch.long,
+                device=data.device,
+            )
             centers = data.index_select(0, seeds)
             for _ in range(iterations):
                 count = torch.zeros((words,), dtype=torch.float32, device=data.device)
@@ -215,13 +224,19 @@ def score_numpy(books, codes, query, scale, top_m=8, score_mode=1, logical_chunk
     return np.concatenate(results).astype(np.float32)
 
 
-def score_torch(books, codes, query, scale, top_m=8, score_mode=1, logical_chunks=None):
+def _lookup_batches(
+    books: "torch.Tensor",
+    codes: "torch.Tensor",
+    query: "torch.Tensor",
+    logical_chunks: Sequence[int] | None,
+) -> Iterator["torch.Tensor"]:
+    """Yield per-chunk approximate scores flattened over token and Q head."""
     import torch
+
     heads, parts, words, width = books.shape
     q = query.detach().reshape(heads, -1, parts, width).float()
     lut = torch.einsum("hgmd,hmkd->hgmk", q, books.float())
     logical = list(range(codes.shape[0])) if logical_chunks is None else list(logical_chunks)
-    results = []
     for start in range(0, len(logical), CHUNK_BATCH):
         indices = torch.tensor(logical[start:start + CHUNK_BATCH], dtype=torch.long, device=codes.device)
         batch = codes.index_select(0, indices)
@@ -230,7 +245,15 @@ def score_torch(books, codes, query, scale, top_m=8, score_mode=1, logical_chunk
         for part in range(parts):
             ids = batch[:, :, :, part].permute(2, 0, 1).reshape(heads, -1).to(dtype=torch.long)
             values.add_(lut[:, :, part].gather(2, ids[:, None].expand(-1, q.shape[1], -1)))
-        flat = values.permute(2, 0, 1).reshape(count, tokens * heads * q.shape[1])
+        yield values.permute(2, 0, 1).reshape(count, tokens * heads * q.shape[1])
+
+
+def score_torch(books, codes, query, scale, top_m=8, score_mode=1, logical_chunks=None):
+    """Reduce PQ scores for each chunk over the supplied query heads."""
+    import torch
+
+    results = []
+    for flat in _lookup_batches(books, codes, query, logical_chunks):
         if score_mode == 0:
             reduced = flat.amax(dim=1)
         else:
@@ -238,6 +261,25 @@ def score_torch(books, codes, query, scale, top_m=8, score_mode=1, logical_chunk
             reduced = flat.mean(dim=1) if take == flat.shape[1] else torch.topk(flat, take, dim=1).values.mean(dim=1)
         results.append(reduced * float(scale))
     return torch.cat(results)
+
+
+def score_torch_topm(
+    books: "torch.Tensor", codes: "torch.Tensor", query: "torch.Tensor", top_m: int
+) -> "torch.Tensor":
+    """Return unscaled local Top-M values in ascending logical chunk order.
+
+    Books and codes describe one KV head shard. Query uses the matching local
+    Q heads in GQA order. The destination rank takes Top-M over the gathered
+    values before applying the attention scale.
+    """
+    import torch
+
+    return torch.cat(
+        [
+            flat.topk(_effective_m(top_m, flat.shape[1]), dim=1).values
+            for flat in _lookup_batches(books, codes, query, None)
+        ]
+    )
 
 
 def exact_scores_numpy(keys, query, scale, top_m=8, score_mode=1, logical_chunks=None):
@@ -255,7 +297,8 @@ def exact_scores_numpy(keys, query, scale, top_m=8, score_mode=1, logical_chunks
 
 
 def build_layers(kv_caches, block_ids, prefix_tokens, chunk_size, block_size,
-                 num_layers, kv_heads, head_dim, options):
+                 num_layers, kv_heads, head_dim, options, *, head_offset: int = 0):
+    """Build PQ summaries from live GPU pages for a contiguous KV head shard."""
     import torch
     validate_parameters(head_dim, options.pq_subspaces, options.pq_codewords,
                         options.pq_iterations, options.pq_train_tokens)
@@ -283,7 +326,10 @@ def build_layers(kv_caches, block_ids, prefix_tokens, chunk_size, block_size,
             training = paged[physical.index_select(0, sample_pages), 0, offsets].detach()
             if not bool(torch.isfinite(training).all().item()):
                 raise RuntimeError("Non-finite PQ training K")
-            books = train_torch(training, options.pq_subspaces, options.pq_codewords, options.pq_iterations)
+            books = train_torch(
+                training, options.pq_subspaces, options.pq_codewords,
+                options.pq_iterations, head_offset=head_offset
+            )
             del training
             codes = torch.empty((chunks, chunk_size, kv_heads, options.pq_subspaces), dtype=torch.uint8, device=cache.device)
             per_chunk = chunk_size // block_size

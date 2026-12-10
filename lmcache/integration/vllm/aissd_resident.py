@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 
 # First Party
 from lmcache.integration.vllm.aissd_page_access import page_major
+from lmcache.integration.vllm.gpu_coarse_pq import score_torch_topm
 from lmcache.integration.vllm.resident_cache import LayerLRU, layer_read_layout, wait_for_archive
 
 logger = init_logger(__name__)
@@ -80,12 +81,14 @@ class ResidentConnectorMixin:
         coarse_mode = str(extra.get("lmcache.aissd_gpu_coarse_mode",
                                    os.environ.get("AISSD_GPU_COARSE_MODE", "off"))).strip().lower()
         if coarse_mode != "off":
-            if self._resident_budget and self._aissd_tp_size > 1:
-                raise ValueError("GPU residency with TP requires GPU coarse mode off")
-            from lmcache.integration.vllm.gpu_coarse_selector import CoarseOptions, GpuCoarseSelector
+            from lmcache.integration.vllm.gpu_coarse_selector import (
+                PQ_ALGORITHM, CoarseOptions, GpuCoarseSelector,
+            )
             options = CoarseOptions.from_extra(extra, chunk, self.sparse_kv_spec.top_n_chunks)
             if not self._resident_budget:
                 raise ValueError("GPU coarse v1 requires aissd_gpu_resident_tokens > 0")
+            if self._aissd_tp_size > 1 and options.algorithm != PQ_ALGORITHM:
+                raise ValueError("GPU coarse with TP requires pq_codebook_lookup_topm")
             self._gpu_coarse = GpuCoarseSelector(options, extra=extra)
         validate_resident_config(self._vllm_config)
         if not self._resident_budget:
@@ -214,7 +217,11 @@ class ResidentConnectorMixin:
                         "request_configs": tracker.request_configs,
                         "recomputed_tail": recomputed_tail,
                     }
-                    if getattr(self, "_gpu_coarse", None) is not None:
+                    coarse = getattr(self, "_gpu_coarse", None)
+                    if coarse is not None and (
+                        self._aissd_tp_size == 1
+                        or coarse.needs_scoring(prefix // self._lmcache_chunk_size)
+                    ):
                         # Scheduler metadata contains IDs only, never tensor
                         # views. The worker reads live post-prefill K before
                         # publishing readiness and releasing these pages.
@@ -538,7 +545,10 @@ class ResidentConnectorMixin:
                 self._resident_archives[req_id] = {
                     **source, "raw": raw, "backend": backend, "tail_kv": tail_kv,
                 }
-                if getattr(self, "_gpu_coarse", None) is not None:
+                coarse = getattr(self, "_gpu_coarse", None)
+                if coarse is not None and (
+                    self._aissd_tp_size == 1 or coarse.needs_scoring(expected)
+                ):
                     from lmcache.integration.vllm.gpu_coarse_selector import build_summary
                     try:
                         build_started = time.perf_counter()
@@ -553,7 +563,9 @@ class ResidentConnectorMixin:
                                 self.kv_caches, source["coarse_block_ids"], source["prefix_tokens"],
                                 self._lmcache_chunk_size, self._block_size, self.num_layers,
                                 self._sparse_num_kv_heads, self._sparse_head_size,
-                                self._gpu_coarse.options.segments, **diagnostic_kwargs)
+                                self._gpu_coarse.options.segments,
+                                head_offset=self._aissd_tp_rank * self._sparse_num_kv_heads,
+                                **diagnostic_kwargs)
                             if capture is not None:
                                 capture.complete_summary(summary)
                     except Exception:
@@ -566,10 +578,12 @@ class ResidentConnectorMixin:
                         raise
                     self._resident_archives[req_id]["coarse_summary"] = summary
                     logger.info("[aissd-gpu-coarse-summary] req=%s chunks=%d layers=%d "
-                                "algorithm=%s segments=%d summary_bytes=%d build_ms=%.3f kv_page_budget_unchanged=1",
+                                "algorithm=%s segments=%d summary_bytes=%d "
+                                "build_ms=%.3f kv_page_budget_unchanged=1 rank=%d",
                                 req_id, summary.num_chunks, len(summary.layers),
                                 self._gpu_coarse.options.algorithm, self._gpu_coarse.options.segments,
-                                summary.nbytes, (time.perf_counter() - build_started) * 1000)
+                                summary.nbytes, (time.perf_counter() - build_started) * 1000,
+                                self._aissd_tp_rank)
                 logger.info(
                     "[aissd-resident-archive] req=%s prefix_tokens=%d chunks=%d "
                     "committed=1 rank=%d",
@@ -646,6 +660,9 @@ class ResidentConnectorMixin:
             context.pop("aissd_gpu_coarse_prepare", None)
             context.pop("aissd_gpu_coarse_finish", None)
             context.pop("aissd_gpu_coarse_required", None)
+            context.pop("aissd_tp_coarse_rows", None)
+            context.pop("aissd_tp_coarse_score", None)
+            context.pop("aissd_tp_coarse_prepare", None)
             context["aissd_resident_active"] = False
         for req_id, state in self._resident_current.items():
             archive = self._resident_archives.get(req_id)
@@ -680,17 +697,33 @@ class ResidentConnectorMixin:
                     "dense_fallback_safe": False,
                 }
 
-    def _resident_publish_context(self, context):
+    def _resident_publish_context(self, context: dict[str, Any]) -> None:
+        """Expose the resident refill and optional PQ hooks for this model step."""
         if self._resident_budget and self._resident_current:
             if self._aissd_tp_size > 1 and not context["host_sparse_decode_ready"]:
                 raise RuntimeError("Resident TP decode has no usable sparse metadata")
             context["aissd_resident_active"] = True
             context["aissd_resident_loader"] = self._resident_resolve_layer
             context["dense_fallback_safe"] = False
-            if getattr(self, "_gpu_coarse", None) is not None:
-                context["aissd_gpu_coarse_required"] = True
-                context["aissd_gpu_coarse_prepare"] = self._resident_coarse_prepare
-                context["aissd_gpu_coarse_finish"] = self._gpu_coarse.finish
+            coarse = getattr(self, "_gpu_coarse", None)
+            if coarse is not None:
+                if self._aissd_tp_size == 1:
+                    context["aissd_gpu_coarse_required"] = True
+                    context["aissd_gpu_coarse_prepare"] = self._resident_coarse_prepare
+                    context["aissd_gpu_coarse_finish"] = coarse.finish
+                else:
+                    # The scheduler's sparse row order and prefix lengths are
+                    # identical across ranks, including within a mixed batch.
+                    rows = [
+                        (row, prefix // self._lmcache_chunk_size)
+                        for row, prefix in enumerate(context["aissd_tp_prefix_tokens"])
+                    ]
+                    active = tuple((row, n) for row, n in rows if coarse.needs_scoring(n))
+                    if active:
+                        context["aissd_tp_coarse_rows"] = active
+                        context["aissd_tp_coarse_score"] = self._resident_score_tp_coarse
+                        context["aissd_tp_coarse_prepare"] = self._resident_prepare_tp_coarse
+                        context["aissd_gpu_coarse_finish"] = coarse.finish
             for req_id in self._resident_current:
                 self._resident_worker[req_id]["context_built"] = True
 
@@ -722,6 +755,39 @@ class ResidentConnectorMixin:
         return self._gpu_coarse.prepare(
             context, query, layer, num_heads, attention_scale,
             archive["coarse_summary"], req_id, self._resident_worker[req_id]["step"])
+
+    def _resident_score_tp_coarse(
+        self, context: dict[str, Any], layer: int, queries: torch.Tensor
+    ) -> torch.Tensor:
+        """Pack this rank's local Top-M scores in sparse row and chunk order."""
+        top_m = int(context["aissd_top_m"])
+        if int(context["aissd_score_mode_code"]) == 0:
+            top_m = 1
+        scores = []
+        for row, chunks in context["aissd_tp_coarse_rows"]:
+            req_id = context["req_ids"][row]
+            summary = self._resident_archives[req_id]["coarse_summary"]
+            if summary.num_chunks != chunks or queries.shape[-1] != summary.head_dim:
+                raise RuntimeError(f"TP PQ shard does not match request {req_id}")
+            books, codes = summary.layers[layer]
+            scores.append(score_torch_topm(books, codes, queries[row], top_m))
+        return torch.cat(scores)
+
+    def _resident_prepare_tp_coarse(
+        self,
+        context: dict[str, Any],
+        layer: int,
+        attention_scale: float,
+        rank_scores: torch.Tensor,
+    ) -> dict[int, dict[str, Any]]:
+        """Use gathered scores to prepare Rank 0's per-request SSD plans."""
+        summary_bytes = {
+            row: self._resident_archives[context["req_ids"][row]]["coarse_summary"].nbytes
+            for row, _ in context["aissd_tp_coarse_rows"]
+        }
+        return self._gpu_coarse.prepare_tp(
+            context, layer, attention_scale, rank_scores, summary_bytes
+        )
 
     def _resident_read_layer(self, backend, manifest, layer, kv_cache, block_ids,
                              *, page_indices=None):

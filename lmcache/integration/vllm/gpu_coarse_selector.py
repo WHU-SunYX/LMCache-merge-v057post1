@@ -14,8 +14,12 @@ import logging
 import os
 from pathlib import Path
 import re
+from typing import TYPE_CHECKING, Any
 
 from lmcache.integration.vllm.aissd_page_access import page_major
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 SCHEMA = "aissd-gpu-coarse-v1"
@@ -175,16 +179,19 @@ class CoarseSummary:
 
 
 def build_summary(kv_caches, block_ids, prefix_tokens, chunk_size, block_size,
-                  num_layers, kv_heads, head_dim, segments, diagnostic=None, algorithm_options=None):
-    """Read live logical pages before release, in bounded 16-chunk batches."""
+                  num_layers, kv_heads, head_dim, segments, diagnostic=None,
+                  algorithm_options=None, *, head_offset: int = 0):
+    """Read live logical pages before release, preserving global PQ head seeds."""
     import torch
 
     if algorithm_options is not None and algorithm_options.algorithm == PQ_ALGORITHM:
         if diagnostic is not None:
             raise ValueError("PQ uses independent capture replay; disable min/max diagnostic capture")
         from lmcache.integration.vllm.gpu_coarse_pq import build_layers
-        layers, nbytes = build_layers(kv_caches, block_ids, prefix_tokens, chunk_size, block_size,
-                                      num_layers, kv_heads, head_dim, algorithm_options)
+        layers, nbytes = build_layers(
+            kv_caches, block_ids, prefix_tokens, chunk_size, block_size,
+            num_layers, kv_heads, head_dim, algorithm_options, head_offset=head_offset
+        )
         return CoarseSummary(layers, chunk_size, prefix_tokens // chunk_size, kv_heads,
                              head_dim, nbytes, PQ_ALGORITHM)
     if algorithm_options is not None and algorithm_options.algorithm == CLUSTER_ALGORITHM:
@@ -298,28 +305,59 @@ def score_candidates(summary, layer, query, logical_chunks, num_heads, attention
         return ranking
 
 
-def compact_candidates(context, positions):
-    """Replace active aliases only; leave persistent per-layer inputs intact."""
-    import torch
-
-    count = int(context["aissd_candidate_count"][0])
-    if (len(set(positions)) != len(positions) or not positions or
-            any(i < 0 or i >= count for i in positions)):
-        raise RuntimeError("Invalid GPU coarse candidate compaction")
-    indices = torch.tensor(positions, dtype=torch.long, device="cpu")
-    replacement = {}
+def _compact_candidate_rows(
+    context: dict[str, Any], positions_by_row: dict[int, list[int]]
+) -> None:
+    """Compact native CPU descriptors into new layer aliases for selected rows."""
+    counts = context["aissd_candidate_count"]
+    lengths = counts.tolist()
+    indices = {}
+    for row, positions in positions_by_row.items():
+        if (
+            not positions or len(set(positions)) != len(positions)
+            or any(i < 0 or i >= lengths[row] for i in positions)
+        ):
+            raise RuntimeError("Invalid GPU coarse candidate compaction")
+        indices[row] = counts.new_tensor(positions).long()
+        lengths[row] = len(positions)
+    width = max(lengths)
+    replacement = {"aissd_candidate_count": counts.new_tensor(lengths)}
     for key in CANDIDATE_KEYS:
         tensor = context[key]
-        if tensor.device.type != "cpu" or tensor.shape[0] != 1:
-            raise RuntimeError("GPU coarse v1 requires one row of CPU native-extent metadata")
-        replacement[key] = tensor.index_select(1, indices).contiguous()
-    # The RPC uses compact candidate IDs; token ranges remain authoritative for
-    # mapping its response back to the request's original logical chunk IDs.
-    replacement["aissd_candidate_chunk_ids"] = torch.arange(
-        len(positions), dtype=torch.int32, device="cpu").reshape(1, -1)
-    replacement["aissd_candidate_count"] = torch.tensor(
-        [len(positions)], dtype=torch.int32, device="cpu")
+        if tensor.device.type != "cpu" or tensor.shape[0] != len(lengths):
+            raise RuntimeError("GPU coarse requires matching CPU native-extent rows")
+        compacted = tensor.new_zeros((len(lengths), width, *tensor.shape[2:]))
+        for row, length in enumerate(lengths):
+            if row not in indices:
+                source = tensor[row, :length]
+            elif key == "aissd_candidate_chunk_ids":
+                # Token starts retain the original logical identity after the RPC.
+                source = tensor.new_tensor(range(length))
+            else:
+                source = tensor[row].index_select(0, indices[row])
+            compacted[row, :length].copy_(source)
+        replacement[key] = compacted
     context.update(replacement)
+
+
+def compact_candidates(context, positions):
+    """Compact the single-request path's active layer without mutating its source."""
+    _compact_candidate_rows(context, {0: positions})
+
+
+def _candidate_ranges(
+    context: dict[str, Any], row: int, chunk_size: int
+) -> tuple[list[int], list[int]]:
+    """Read complete and chunk-aligned logical intervals from one candidate row."""
+    count = int(context["aissd_candidate_count"][row])
+    starts = context["aissd_candidate_token_start"][row, :count].tolist()
+    ends = context["aissd_candidate_token_end"][row, :count].tolist()
+    if count <= 0 or len(starts) != count or any(
+        s < 0 or s % chunk_size or e - s != chunk_size
+        for s, e in zip(starts, ends, strict=True)
+    ):
+        raise RuntimeError("GPU coarse candidates must be complete logical chunks")
+    return starts, ends
 
 
 class GpuCoarseSelector:
@@ -342,19 +380,21 @@ class GpuCoarseSelector:
             from lmcache.integration.vllm.gpu_coarse_diagnostic import CoarseDiagnostic
             self.diagnostic = CoarseDiagnostic.from_extra(extra, options)
 
+    def needs_scoring(self, chunks: int) -> bool:
+        """Report whether any active production or shadow budget trims the prefix."""
+        opts = self.options
+        budget = min(opts.shadow_budgets) if opts.mode == "shadow" else opts.candidates
+        return chunks > budget
+
     def prepare(self, context, query, layer, num_heads, attention_scale,
                 summary, req_id, step):
+        """Prepare the single-request ranking and the layer's RPC descriptors."""
         if (int(context.get("host_active_reqs", 0)) != 1 or
                 not context.get("aissd_resident_active") or
                 not context.get("host_sparse_decode_ready")):
             raise RuntimeError("GPU coarse v1 requires active single-request resident decode")
-        count = int(context["aissd_candidate_count"][0])
-        starts = [int(x) for x in context["aissd_candidate_token_start"][0, :count].tolist()]
-        ends = [int(x) for x in context["aissd_candidate_token_end"][0, :count].tolist()]
-        if count <= 0 or len(starts) != count or any(
-                s < 0 or s % summary.chunk_size or e - s != summary.chunk_size
-                for s, e in zip(starts, ends)):
-            raise RuntimeError("GPU coarse candidates must be complete logical chunks")
+        starts, ends = _candidate_ranges(context, 0, summary.chunk_size)
+        count = len(starts)
         logical = [s // summary.chunk_size for s in starts]
         if getattr(summary, "algorithm", ALGORITHM) != self.options.algorithm:
             raise RuntimeError("GPU coarse algorithm and archived summary disagree")
@@ -372,31 +412,72 @@ class GpuCoarseSelector:
         else:
             ranking = score_candidates(summary, layer, query, logical, num_heads,
                                        attention_scale, diagnostic=diagnostic)
-        opts = self.options
-        positions = select_positions(ranking, starts, opts.candidates, opts.keep_first, opts.keep_recent)
-        plan = {"req_id": str(req_id), "step": int(step), "layer_id": int(layer),
-                "candidate_count": count, "logical": logical, "starts": starts,
-                "ranking": ranking, "positions": positions,
-                "summary_bytes": summary.nbytes}
-        if opts.algorithm in (CLUSTER_ALGORITHM, PQ_ALGORITHM):
-            plan["top_m"] = int(context.get("aissd_top_m", 8))
-            plan["score_mode"] = int(context.get("aissd_score_mode_code", 1))
+        plan = self._make_plan(
+            context, req_id, step, layer, starts, logical, ranking, summary.nbytes
+        )
+        positions = plan["positions"]
         if diagnostic is not None:
             diagnostic.set_positions(positions)
             plan["diagnostic"] = diagnostic
-        if opts.mode == "on":
+        if self.options.mode == "on":
             compact_candidates(context, positions)
         context["aissd_gpu_coarse_input_count"] = count
-        context["aissd_gpu_coarse_submitted_count"] = len(positions) if opts.mode == "on" else count
+        context["aissd_gpu_coarse_submitted_count"] = (
+            len(positions) if self.options.mode == "on" else count
+        )
         return plan
 
-    def finish(self, context, plan):
+    def prepare_tp(
+        self,
+        context: dict[str, Any],
+        layer: int,
+        attention_scale: float,
+        rank_scores: "torch.Tensor",
+        summary_bytes: dict[int, int],
+    ) -> dict[int, dict[str, Any]]:
+        """Prepare Rank 0's per-request RPC plans from gathered local Top-M values.
+
+        Rank scores are packed over logical chunks in the order of
+        aissd_tp_coarse_rows. Only the latter's batch rows may be compacted.
+        Shadow plans leave all full-bucket descriptors in place.
+        """
+        rows = context["aissd_tp_coarse_rows"]
+        if not bool(rank_scores.isfinite().all().item()):
+            raise RuntimeError("Non-finite TP PQ candidate scores")
+        top_m = int(context["aissd_top_m"])
+        if int(context["aissd_score_mode_code"]) == 0:
+            top_m = 1
+        available = rank_scores.shape[1]
+        take = top_m if 0 < top_m < available else available
+        scores = rank_scores.topk(take, dim=1).values.mean(dim=1) * attention_scale
+        chunk_size = int(context["chunk_size"])
+        plans = {}
+        for (row, chunks), row_scores in zip(
+            rows, scores.split([n for _, n in rows]), strict=True
+        ):
+            starts, _ = _candidate_ranges(context, row, chunk_size)
+            logical = [start // chunk_size for start in starts]
+            if max(logical) >= chunks:
+                raise RuntimeError("SSD candidate is outside its TP PQ summary")
+            ordering = row_scores[logical].argsort(descending=True, stable=True)
+            plans[row] = self._make_plan(
+                context, context["req_ids"][row], context["aissd_tp_decode_steps"][row],
+                layer, starts, logical, ordering.cpu().tolist(), summary_bytes[row]
+            )
+        if self.options.mode == "on":
+            _compact_candidate_rows(
+                context, {row: plan["positions"] for row, plan in plans.items()}
+            )
+        return plans
+
+    def finish(self, context, plan, *, row: int = 0):
+        """Resolve SSD-selected IDs and write diagnostics for one request row."""
         opts = self.options
-        n = int(context["aissd_rpc_selected_chunk_lens"][0])
-        ids = [int(x) for x in context["aissd_rpc_selected_chunk_ids"][0, :n].tolist()]
-        count = int(context["aissd_candidate_count"][0])
-        candidate_ids = context["aissd_candidate_chunk_ids"][0, :count].tolist()
-        starts = context["aissd_candidate_token_start"][0, :count].tolist()
+        n = int(context["aissd_rpc_selected_chunk_lens"][row])
+        ids = [int(x) for x in context["aissd_rpc_selected_chunk_ids"][row, :n].tolist()]
+        count = int(context["aissd_candidate_count"][row])
+        candidate_ids = context["aissd_candidate_chunk_ids"][row, :count].tolist()
+        starts = context["aissd_candidate_token_start"][row, :count].tolist()
         chunk = int(context["chunk_size"])
         mapping = {int(i): int(s) // chunk for i, s in zip(candidate_ids, starts)}
         if (n <= 0 or n > int(context["top_n_chunks"]) or len(ids) != n or
@@ -427,6 +508,8 @@ class GpuCoarseSelector:
                   "ssd_selected_logical_chunks": selected,
                   "reference": "full_candidate_ssd_selector" if opts.mode == "shadow" else None,
                   "recall_by_budget": curves}
+        if "aissd_tp_coarse_rows" in context:
+            record.update(tp_size=int(context["aissd_tp_size"]), rank=0)
         if opts.algorithm == CLUSTER_ALGORITHM:
             record.update(cluster_centroids=opts.cluster_centroids, cluster_outliers=opts.cluster_outliers,
                           cluster_iterations=opts.cluster_iterations, cluster_top_m=plan["top_m"],
@@ -441,3 +524,26 @@ class GpuCoarseSelector:
         # destroyed. The checker rejects duplicate request/step/layer records.
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+
+    def _make_plan(
+        self,
+        context: dict[str, Any],
+        req_id: str,
+        step: int,
+        layer: int,
+        starts: list[int],
+        logical: list[int],
+        ranking: list[int],
+        summary_bytes: int,
+    ) -> dict[str, Any]:
+        opts = self.options
+        positions = select_positions(
+            ranking, starts, opts.candidates, opts.keep_first, opts.keep_recent
+        )
+        return {
+            "req_id": str(req_id), "step": int(step), "layer_id": int(layer),
+            "candidate_count": len(starts), "logical": logical, "starts": starts,
+            "ranking": ranking, "positions": positions, "summary_bytes": summary_bytes,
+            "top_m": int(context.get("aissd_top_m", 8)),
+            "score_mode": int(context.get("aissd_score_mode_code", 1)),
+        }

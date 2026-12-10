@@ -319,7 +319,19 @@ The AI-SSD vLLM integration supports a per-request Decode KV budget with
 ``lmcache.aissd_gpu_resident_tokens`` in ``kv_connector_extra_config``.
 Use one TP group with BF16 KV, an SSD sparse selector, synchronous eager
 execution, disabled vLLM prefix caching, and legacy full-load prefill.
-Keep GPU coarse selection and SSD Layer/Token reuse disabled for Part 1.
+Keep SSD Layer/Token reuse disabled for GPU residency with TP.
+
+GPU coarse selection with TP
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Set ``lmcache.aissd_gpu_coarse_algorithm=pq_codebook_lookup_topm`` and
+``lmcache.aissd_gpu_coarse_candidates=256`` to use a 256-chunk coarse
+budget. In ``shadow`` mode, a trace file records how many of the full
+SSD selector's Top-N chunks the GPU proposal retained. In ``on`` mode,
+each SSD request uses the pruned candidate table. For a 64K workload,
+allow up to 512 input candidates and prepare both c512 and c256 QKPack
+sidecars. Each TP rank accounts for its PQ summary separately from the
+resident KV page budget.
 
 Every rank confirms its archive at the same prompt boundary before vLLM
 recycles prefix pages. Each worker reads its own selected K/V shards into its
