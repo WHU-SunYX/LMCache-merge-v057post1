@@ -60,6 +60,7 @@ class _CPUConnector(LMCacheConnectorV1Impl):
         self.async_loading = loading == "async"
         self.use_layerwise = loading == "layerwise"
         self.enable_blending = False
+        self._resident_budget = 0
 
 
 class _TPBatchConnector(_CPUConnector):
@@ -78,7 +79,6 @@ class _TPBatchConnector(_CPUConnector):
         self._aissd_tp_size = 2
         self._aissd_tp_rank = rank
         self._aissd_tp_layer_policy = layer_policy
-        self._resident_budget = 0
         self._block_size = 2
         self._sparse_max_reqs = 4
         self._sparse_max_slots = 16
@@ -197,18 +197,38 @@ def test_tp_resident_ack_requires_all_distinct_ranks() -> None:
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("staged", [False, True])
 def test_tp_resident_refill_follows_sparse_rows(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, staged: bool,
 ) -> None:
+    from vllm.v1.attention.backends.aissd_tp import build_tp_attention_metadata
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    from lmcache.integration.vllm import aissd_resident
+    from lmcache.integration.vllm.aissd_prefill_stage import PrefillLayerStager
+
+    class _MemoryPrefillStager(PrefillLayerStager):
+        def stage(self, backend, archive, layer, cache, local_block_ids, **kwargs):
+            assert archive[0].path == "warm-kv"
+            assert local_block_ids == [11, 12]
+            assert kwargs == {"local_tokens": 3, "restore_tokens": 0}
+            self._buffer = torch.full(
+                (2, self.capacity, 1, 2), 31, dtype=torch.bfloat16
+            )
+            return self._buffer.unbind(0)
+
     class _MemoryResidentConnector(_TPBatchConnector):
         def _resident_read_layer(
             self, backend, manifest, layer, kv_cache, block_ids, **kwargs
         ) -> int:
+            if staged:
+                assert kwargs["page_indices"].tolist() == block_ids
             kv_cache[block_ids] = manifest["value"] + layer
             return len(block_ids) * kv_cache.element_size()
 
     group = MagicMock(world_size=4)
     monkeypatch.setattr(vllm_v1_adapter, "get_tp_group", lambda: group)
+    monkeypatch.setattr(aissd_resident, "get_tp_group", lambda: group)
 
     def gather_status(peers: list, local: tuple, **kwargs) -> None:
         peers[:] = [local] * 4
@@ -262,6 +282,41 @@ def test_tp_resident_refill_follows_sparse_rows(
         }
         for req, pages in (("A", [5, 6]), ("B", [7, 8]))
     }
+    if staged:
+        connector._resident_staged_prefill = True
+        connector._resident_page_access = "batched"
+        connector._sparse_num_kv_heads = 1
+        connector._sparse_head_size = 2
+        connector._resident_prefill_stager = _MemoryPrefillStager(
+            max_tokens=16, num_layers=2, chunk_size=4, block_size=2,
+            heads=1, head_dim=2,
+        )
+        metadata.requests.append(
+            ReqMeta(
+                req_id="prefill",
+                token_ids=list(range(7)),
+                slot_mapping=torch.zeros(7, dtype=torch.long),
+                load_spec=LoadSpec(
+                    vllm_cached_tokens=0, lmcache_cached_tokens=4, can_load=True
+                ),
+            )
+        )
+        metadata.aissd_resident_states["prefill"] = {
+            "prefill": True, "prefix_tokens": 4, "external_tail_tokens": 0,
+            "computed_before": 4, "total_tokens": 7, "owned_blocks": 2,
+            "logical_block_ids": [0, 0, 11, 12],
+        }
+        layout = {
+            "path": "warm-kv", "token_start": 0, "token_end": 4, "num_tokens": 4,
+            "shape": [2, 2, 4, 2], "dtype": "torch.bfloat16", "fmt": "KV_2LTD",
+            "file_offset": 4096, "nbytes": 64,
+        }
+        backend = MagicMock()
+        backend.get_sparse_kv_candidate_manifest.return_value = [layout]
+        engine.storage_manager = MagicMock(storage_backends={"gds": backend})
+        engine.token_database = MagicMock(
+            **{"process_tokens.return_value": [(0, 4, "key")]}
+        )
 
     def load(ids: list[str], starts: list[int], prefill: list[bool]) -> dict:
         connector.start_load_kv(
@@ -273,15 +328,48 @@ def test_tp_resident_refill_follows_sparse_rows(
         )
         return connector.get_sparse_kv_step_context()
 
-    context = load(["B", "cold", "A"], [0, 1, 4, 5], [False, True, False])
+    context = load(["B", "prefill", "A"], [0, 1, 4, 5], [False, True, False])
     assert context["req_ids"] == ["B", "A"]
     assert context["aissd_tp_batch_rows"] == (0, 2)
     assert not context["dense_fallback_safe"]
-    cache = torch.zeros(16, dtype=torch.bfloat16)
+    cache = torch.zeros((16, 1, 2, 4) if staged else (16,), dtype=torch.bfloat16)
     context["aissd_resident_loader"](context, 0, cache, [[4], [0]])
     assert context["fa_block_table"][:2, :3].tolist() == [[7, 8, 10], [5, 6, 9]]
-    assert cache[[5, 6, 7, 8]].tolist() == [10, 10, 21, 21]
+    assert cache[[5, 6, 7, 8]].reshape(4, -1)[:, 0].tolist() == [10, 10, 21, 21]
     assert context["sparse_selected_loaded_chunks"] == 2
+
+    if staged:
+        engine.retrieve.assert_not_called()
+        original = FlashAttentionMetadata(
+            num_actual_tokens=5, max_query_len=3, max_seq_len=9,
+            query_start_loc=torch.tensor([0, 1, 4, 5], dtype=torch.int32),
+            seq_lens=torch.tensor([9, 7, 9], dtype=torch.int32),
+            block_table=torch.tensor(
+                [[0, 0, 0, 0], [0, 0, 11, 12], [0, 0, 0, 0]], dtype=torch.int32
+            ),
+            slot_mapping=torch.arange(5),
+        )
+        composed = build_tp_attention_metadata(original, context)
+        q = torch.zeros(5, 1, 2, dtype=torch.bfloat16)
+        out = torch.empty_like(q)
+        row_lengths = []
+
+        def attention(layer, query, key, value, row_cache, meta, *, output):
+            row_lengths.extend(meta.seq_lens.tolist())
+            assert meta.query_start_loc.tolist() == [0, len(query)]
+            first_page = int(meta.block_table[0, 0])
+            source = row_cache[0] if isinstance(row_cache, tuple) else row_cache
+            return output.fill_(source[first_page, 0, 0, 0].item())
+
+        result = connector._resident_prefill_forward(
+            attention, "model.layers.0.self_attn.attn", None, q, q, q, cache,
+            composed, out,
+        )
+        assert row_lengths == [5, 7, 5]
+        assert result[:, 0, 0].tolist() == [21, 31, 31, 31, 10]
+        assert original.block_table[1].tolist() == [0, 0, 11, 12]
+        metadata.aissd_resident_states.pop("prefill")
+        metadata.requests.pop()
 
     metadata.aissd_resident_states.pop("B")
     metadata.aissd_resident_reset_ids = {"B"}

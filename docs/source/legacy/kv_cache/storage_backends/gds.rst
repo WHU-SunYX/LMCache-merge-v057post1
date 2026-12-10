@@ -318,7 +318,7 @@ AI-SSD GPU-resident KV with tensor parallelism
 The AI-SSD vLLM integration supports a per-request Decode KV budget with
 ``lmcache.aissd_gpu_resident_tokens`` in ``kv_connector_extra_config``.
 Use one TP group with BF16 KV, an SSD sparse selector, synchronous eager
-execution, disabled vLLM prefix caching, and legacy full-load prefill.
+execution, and disabled vLLM prefix caching.
 Keep SSD Layer/Token reuse disabled for GPU residency with TP.
 
 GPU coarse selection with TP
@@ -336,4 +336,20 @@ resident KV page budget.
 Every rank confirms its archive at the same prompt boundary before vLLM
 recycles prefix pages. Each worker reads its own selected K/V shards into its
 hot pages. Plan the KV pool for the full legacy prefill and the resident Decode
-requests that can overlap with it.
+requests that can overlap with it when using legacy full-load prefill.
+
+Staged prefill with TP
+^^^^^^^^^^^^^^^^^^^^^^
+
+Choose ``lmcache.aissd_gpu_prefill_mode=staged`` with chunked prefill and an
+explicit model length. Each rank stages its archived K/V heads for dense
+causal prefill. Staged prefill rows can run alongside resident sparse Decode
+rows. Requests have fixed prompts and must fit their generated tail within
+the resident budget.
+
+Set ``lmcache.aissd_gpu_prefill_prefetch=true`` to use two shared staging
+buffers per rank. Set ``lmcache.aissd_gpu_page_access=batched`` for batched
+page copies on the resident Decode path. The memory planner covers one live
+window or one resident budget per configured sequence, whichever is larger,
+and one shared null page. Allow separate memory for the staging buffers and
+optional PQ summaries.

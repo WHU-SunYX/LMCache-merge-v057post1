@@ -2,8 +2,10 @@
 """Archive acknowledgements and local KV hot pages for eager GPU residency."""
 
 # Standard
+from collections.abc import Callable, Sequence
+from copy import copy
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import ctypes
 import os
 import re
@@ -11,6 +13,7 @@ import time
 
 # Third Party
 import torch
+from vllm.distributed import get_tp_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorWorkerMetadata
 from vllm.logger import init_logger
 
@@ -18,6 +21,13 @@ from vllm.logger import init_logger
 from lmcache.integration.vllm.aissd_page_access import page_major
 from lmcache.integration.vllm.gpu_coarse_pq import score_torch_topm
 from lmcache.integration.vllm.resident_cache import LayerLRU, layer_read_layout, wait_for_archive
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    from lmcache.inprocess.integration.vllm.vllm_v1_adapter import (
+        LMCacheConnectorMetadata,
+    )
 
 logger = init_logger(__name__)
 
@@ -273,25 +283,39 @@ class ResidentConnectorMixin:
             raise RuntimeError("AISSD staged prefill archive has missing token ranges")
         return infos
 
-    def _resident_begin_prefill(self, metadata, states):
-        import torch
+    def _resident_begin_prefill(
+        self,
+        metadata: "LMCacheConnectorMetadata",
+        states: dict[str, dict[str, Any]],
+        request_ids: Sequence[str],
+        query_starts: Sequence[int],
+    ) -> None:
+        """Build rank-local archive plans in the actual model batch order."""
         from lmcache.integration.vllm.aissd_prefill_stage import PrefillLayerStager
 
+        if not self._resident_staged_prefill:
+            raise RuntimeError("Unexpected AISSD staged prefill batch")
+        if self._aissd_tp_size == 1 and len(request_ids) == 0 and len(states) == 1:
+            req_id, state = next(iter(states.items()))
+            request_ids = (req_id,)
+            query_starts = (0, state["total_tokens"] - state["computed_before"])
+        starts = tuple(int(start) for start in query_starts[: len(request_ids) + 1])
+        ranges = tuple(zip(starts[:-1], starts[1:], strict=True))
+        requests = {req.req_id: req for req in metadata.requests}
+        if (
+            len(starts) != len(request_ids) + 1
+            or starts[0] != 0
+            or any(start >= end for start, end in ranges)
+            or len(set(request_ids)) != len(request_ids)
+            or not states.keys() <= set(request_ids)
+            or not states.keys() <= requests.keys()
+        ):
+            raise RuntimeError("AISSD staged prefill does not match the model batch")
         if self._resident_prefill_prefetch:
             from lmcache.integration.vllm.aissd_prefill_prefetch import PrefetchingPrefillLayerStager
             stager_type = PrefetchingPrefillLayerStager
         else:
             stager_type = PrefillLayerStager
-        if not self._resident_staged_prefill or len(states) != 1:
-            raise RuntimeError("Unexpected AISSD staged prefill batch")
-        req_id, state = next(iter(states.items()))
-        matches = [r for r in metadata.requests if r.req_id == req_id]
-        if len(matches) != 1:
-            raise RuntimeError("Missing AISSD staged prefill connector request")
-        req = matches[0]
-        prefix = state["prefix_tokens"]
-        restore = state["external_tail_tokens"]
-        archived = prefix + (self._lmcache_chunk_size if restore else 0)
         stager = self._resident_prefill_stager
         if stager is None:
             stager = stager_type(
@@ -301,80 +325,175 @@ class ResidentConnectorMixin:
                 head_dim=self._sparse_head_size)
             self._resident_prefill_stager = stager
         backend = self._resident_gds_backend()
-        plan = ()
-        if archived:
-            infos = self._resident_prefill_archive_infos(req.token_ids[:archived], archived,
-                                                        req.request_configs)
-            manifests = backend.get_sparse_kv_candidate_manifest(
-                infos, req_id=req_id, chunk_size=self._lmcache_chunk_size)
-            plan = stager.plan_archive(manifests, prefix_tokens=archived)
-        total = state["total_tokens"]
-        prefix_pages = prefix // self._block_size
-        logical_pages = state["logical_block_ids"]
-        local_pages = logical_pages[prefix_pages:]
-        if (len(local_pages) != state["owned_blocks"] or any(i <= 0 for i in local_pages)
-                or len(set(local_pages)) != len(local_pages)
-                or len(logical_pages) != (total + self._block_size - 1) // self._block_size
-                or any(logical_pages[:prefix_pages])):
-            raise RuntimeError("AISSD staged prefill logical table has invalid live pages")
-        table = None
-        if plan:
+        rows = {}
+        for index, req_id in enumerate(request_ids):
+            state = states.get(req_id)
+            if state is None:
+                continue
+            req = requests[req_id]
+            prefix = state["prefix_tokens"]
+            restore = state["external_tail_tokens"]
+            total = state["total_tokens"]
             pages = (total + self._block_size - 1) // self._block_size
-            table = torch.arange(pages, dtype=torch.int32, device=self.device).reshape(1, -1)
+            prefix_pages = prefix // self._block_size
+            logical_pages = state["logical_block_ids"]
+            local_pages = logical_pages[prefix_pages:]
+            if (
+                len(local_pages) != state["owned_blocks"]
+                or len(logical_pages) != pages
+                or any(logical_pages[:prefix_pages])
+                or any(page <= 0 for page in local_pages)
+                or len(set(local_pages)) != len(local_pages)
+                or starts[index + 1] - starts[index]
+                != total - state["computed_before"]
+            ):
+                raise RuntimeError(
+                    f"AISSD staged prefill has invalid pages or queries for {req_id}"
+                )
+            archived = prefix + (self._lmcache_chunk_size if restore else 0)
+            plan = ()
+            table = None
+            if archived:
+                infos = self._resident_prefill_archive_infos(
+                    req.token_ids[:archived], archived, req.request_configs
+                )
+                manifests = backend.get_sparse_kv_candidate_manifest(
+                    infos, req_id=req_id, chunk_size=self._lmcache_chunk_size
+                )
+                plan = stager.plan_archive(manifests, prefix_tokens=archived)
+                table = torch.arange(
+                    pages, dtype=torch.int32, device=self.device
+                ).reshape(1, -1)
+            rows[index] = {
+                "req_id": req_id, "state": state, "plan": plan,
+                "local_pages": local_pages, "table": table,
+                "read_bytes": 2 * archived * stager.token_bytes * self.num_layers,
+            }
         self._resident_prefill_current = {
-            "req_id": req_id, "state": state, "plan": plan, "backend": backend,
-            "local_pages": local_pages, "table": table, "layers": set(),
-            "read_bytes": 2 * archived * stager.token_bytes * self.num_layers,
+            "rows": rows,
+            "backend": backend,
+            "layers": set(),
+            "query_starts": starts,
+            "query_ranges": ranges,
+            "row_query_offsets": torch.tensor(
+                [(0, end - start) for start, end in ranges],
+                dtype=torch.int32,
+                device=self.device,
+            ),
             "started": time.perf_counter(),
         }
         if self._resident_prefill_prefetch:
+            first, *other = rows.values()
             stager.begin_prefetch_step(
-                backend, plan, self.device, req_id=req_id, computed=total)
+                backend, first["plan"], self.device, req_id=first["req_id"],
+                computed=first["state"]["total_tokens"],
+                additional_archives=tuple(row["plan"] for row in other),
+            )
 
-    def _resident_prefill_forward(self, attention, layer_id, layer, query, key, value,
-                                  cache, attn_metadata, output):
-        from copy import copy
-
-        current = self._resident_prefill_current
-        state = current["state"]
-        total = state["total_tokens"]
-        num_query = total - state["computed_before"]
-        if (attn_metadata is None or attn_metadata.num_actual_tokens != num_query
-                or attn_metadata.max_query_len != num_query or attn_metadata.max_seq_len != total
-                or attn_metadata.seq_lens.numel() != 1 or not attn_metadata.causal
-                or not 0 <= layer_id < self.num_layers or layer_id in current["layers"]):
-            raise RuntimeError("Unexpected AISSD staged prefill attention metadata")
+    def _resident_prefill_forward(
+        self,
+        attention: Callable[..., torch.Tensor],
+        layer_name: str,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        cache: torch.Tensor,
+        attn_metadata: "FlashAttentionMetadata | None",
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        """Execute each row against staged, dense, or resolved resident pages."""
+        error = None
         try:
-            if current["plan"]:
-                stager = self._resident_prefill_stager
-                stager.stage(current["backend"], current["plan"], layer_id, cache,
-                             current["local_pages"], local_tokens=total - state["prefix_tokens"],
-                             restore_tokens=state["external_tail_tokens"])
-                staged_pages = stager.paged_view(total, pages_first=True)
-                # The SSD archive has separate K/V planes. FA can consume both
-                # as page views without repacking the whole staged prefix.
-                if cache.ndim == 4:
-                    cache = staged_pages.unbind(1)
-                elif cache.shape[1] == 2:
-                    cache = staged_pages
-                else:
-                    cache = staged_pages.transpose(0, 1)
-                attn_metadata = copy(attn_metadata)
-                attn_metadata.block_table = current["table"]
-                attn_metadata.max_seq_len = total
-                attn_metadata.scheduler_metadata = None
-                if hasattr(attn_metadata, "use_cascade"):
-                    attn_metadata.use_cascade = False
-                    attn_metadata.prefix_scheduler_metadata = None
-                attn_metadata.max_num_splits = 0
-            result = attention(layer, query, key, value, cache, attn_metadata, output=output)
-            if current["plan"] and self._resident_prefill_prefetch:
-                stager.finish_layer(layer_id)
-            current["layers"].add(layer_id)
-            return result
+            current = self._resident_prefill_current
+            starts = current["query_starts"]
+            match = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", layer_name)
+            layer_id = int(match.group(1)) if match else -1
+            if (
+                attn_metadata is None
+                or attn_metadata.num_actual_tokens != starts[-1]
+                or attn_metadata.seq_lens.numel() != len(starts) - 1
+                or attn_metadata.causal is not True
+                or not 0 <= layer_id < self.num_layers
+                or layer_id in current["layers"]
+            ):
+                raise RuntimeError("Unexpected AISSD staged prefill attention metadata")
+            stager = self._resident_prefill_stager
+            # A single workspace can be reused after the preceding row's FA
+            # finishes on the compute stream. Decode rows use the TP tables
+            # already composed by the selector and keep their original slices.
+            lengths = attn_metadata.seq_lens.tolist()
+            for index, (start, end) in enumerate(current["query_ranges"]):
+                row = current["rows"].get(index)
+                row_cache = cache
+                metadata = copy(attn_metadata)
+                metadata.num_actual_tokens = metadata.max_query_len = end - start
+                metadata.query_start_loc = current["row_query_offsets"][index]
+                metadata.seq_lens = attn_metadata.seq_lens[index : index + 1]
+                metadata.slot_mapping = attn_metadata.slot_mapping[start:end]
+                metadata.max_seq_len = lengths[index]
+                metadata.block_table = attn_metadata.block_table[index : index + 1]
+                metadata.scheduler_metadata = None
+                metadata.max_num_splits = 0
+                if hasattr(metadata, "use_cascade"):
+                    metadata.use_cascade = False
+                    metadata.prefix_scheduler_metadata = None
+                if row is not None:
+                    state = row["state"]
+                    total = state["total_tokens"]
+                    if lengths[index] != total:
+                        raise RuntimeError(
+                            "AISSD staged prefill sequence length changed"
+                        )
+                    if row["plan"]:
+                        stager.stage(
+                            current["backend"], row["plan"], layer_id, cache,
+                            row["local_pages"],
+                            local_tokens=total - state["prefix_tokens"],
+                            restore_tokens=state["external_tail_tokens"],
+                        )
+                        staged = stager.paged_view(total, pages_first=True)
+                        if cache.ndim == 4:
+                            row_cache = staged.unbind(1)
+                        elif cache.shape[1] == 2:
+                            row_cache = staged
+                        else:
+                            row_cache = staged.transpose(0, 1)
+                        metadata.block_table = row["table"]
+                attention(
+                    layer, query[start:end], key[start:end], value[start:end],
+                    row_cache, metadata, output=output[start:end],
+                )
+                if row is not None and row["plan"] and self._resident_prefill_prefetch:
+                    stager.finish_layer(layer_id)
+        except Exception as exc:
+            error = exc
         except BaseException:
             self._resident_abort_prefill_prefetch()
             raise
+        if self._aissd_tp_size > 1:
+            tp = get_tp_group()
+            errors = [None] * tp.world_size
+            try:
+                with torch.inference_mode(False):
+                    torch.distributed.all_gather_object(
+                        errors, None if error is None else str(error),
+                        group=tp.cpu_group,
+                    )
+            except BaseException:
+                self._resident_abort_prefill_prefetch()
+                raise
+            for rank, peer_error in enumerate(errors):
+                if peer_error is not None:
+                    self._resident_abort_prefill_prefetch()
+                    raise RuntimeError(
+                        f"AISSD staged prefill failed on rank {rank}: {peer_error}"
+                    ) from error
+        elif error is not None:
+            self._resident_abort_prefill_prefetch()
+            raise error
+        current["layers"].add(layer_id)
+        return output
 
     def _resident_archive_pq(self, archive):
         import torch
@@ -399,7 +518,10 @@ class ResidentConnectorMixin:
             training = keys.index_select(0, samples)
             if not bool(torch.isfinite(training).all().item()):
                 raise RuntimeError("Non-finite AISSD staged PQ training K")
-            books = train_torch(training, opts.pq_subspaces, opts.pq_codewords, opts.pq_iterations)
+            books = train_torch(
+                training, opts.pq_subspaces, opts.pq_codewords, opts.pq_iterations,
+                head_offset=self._aissd_tp_rank * heads,
+            )
             del training
             codes = torch.empty((tokens // chunk, chunk, heads, opts.pq_subspaces),
                                 dtype=torch.uint8, device=self.device)
@@ -601,34 +723,68 @@ class ResidentConnectorMixin:
         if self._resident_current or prefill:
             torch.cuda.synchronize(self.device)
         if prefill:
-            state = prefill["state"]
             stager = self._resident_prefill_stager
-            logger.info("[aissd-prefill-step] req=%s computed=%d archived_before=%d "
-                        "ready=%d owned_blocks=%d released_blocks=%d staged_read_bytes=%d "
-                        "workspace_bytes=%d peak_allocated_bytes=%d elapsed_ms=%.3f",
-                        prefill["req_id"], state["total_tokens"], state["prefix_tokens"],
-                        ready.get(prefill["req_id"], 0), state["owned_blocks"],
-                        state["released_blocks"], prefill["read_bytes"],
-                        stager.allocated_bytes, torch.cuda.max_memory_allocated(self.device),
-                        (time.perf_counter() - prefill["started"]) * 1000)
+            context = getattr(self, "_sparse_current_step_context", None) or {}
+            decode_rows = int(context.get("host_active_reqs", 0))
+            generation = int(context.get("context_generation", -1)) if decode_rows else -1
+            for row in prefill["rows"].values():
+                state = row["state"]
+                logger.info(
+                    "[aissd-prefill-step] req=%s computed=%d archived_before=%d "
+                    "ready=%d owned_blocks=%d released_blocks=%d staged_read_bytes=%d "
+                    "workspace_bytes=%d peak_allocated_bytes=%d elapsed_ms=%.3f "
+                    "rank=%d generation=%d sparse_decode_rows=%d",
+                    row["req_id"],
+                    state["total_tokens"],
+                    state["prefix_tokens"],
+                    ready.get(row["req_id"], 0),
+                    state["owned_blocks"],
+                    state["released_blocks"],
+                    row["read_bytes"],
+                    stager.allocated_bytes,
+                    torch.cuda.max_memory_allocated(self.device),
+                    (time.perf_counter() - prefill["started"]) * 1000,
+                    self._aissd_tp_rank,
+                    generation,
+                    decode_rows,
+                )
             stats = prefill.get("prefetch_stats")
             if stats is not None:
-                logger.info("[aissd-prefill-prefetch] req=%s computed=%d enabled=1 "
-                            "lookahead_layers=1 buffers=%d submitted_layers=%d staged_layers=%d "
-                            "prefetched_layers=%d ready_on_arrival=%d read_ops=%d read_bytes=%d "
-                            "io_ms=%.3f host_wait_ms=%.3f first_layer_wait_ms=%.3f "
-                            "reuse_wait_ms=%.3f workspace_bytes=%d wall_ms=%.3f",
-                            prefill["req_id"], state["total_tokens"], stats["buffers"],
-                            stats["submitted_layers"], stats["staged_layers"],
-                            stats["prefetched_layers"], stats["ready_on_arrival"],
-                            stats["read_ops"], stats["read_bytes"], stats["io_ms"],
-                            stats["host_wait_ms"], stats["first_layer_wait_ms"],
-                            stats["reuse_wait_ms"], stats["workspace_bytes"], stats["wall_ms"])
+                first = next(iter(prefill["rows"].values()))
+                logger.info(
+                    "[aissd-prefill-prefetch] req=%s computed=%d enabled=1 "
+                    "lookahead_layers=1 buffers=%d submitted_layers=%d staged_layers=%d "
+                    "prefetched_layers=%d ready_on_arrival=%d read_ops=%d read_bytes=%d "
+                    "io_ms=%.3f host_wait_ms=%.3f first_layer_wait_ms=%.3f "
+                    "reuse_wait_ms=%.3f workspace_bytes=%d wall_ms=%.3f "
+                    "archive_rows=%d rank=%d",
+                    first["req_id"],
+                    first["state"]["total_tokens"],
+                    stats["buffers"],
+                    stats["submitted_layers"],
+                    stats["staged_layers"],
+                    stats["prefetched_layers"],
+                    stats["ready_on_arrival"],
+                    stats["read_ops"],
+                    stats["read_bytes"],
+                    stats["io_ms"],
+                    stats["host_wait_ms"],
+                    stats["first_layer_wait_ms"],
+                    stats["reuse_wait_ms"],
+                    stats["workspace_bytes"],
+                    stats["wall_ms"],
+                    stats["archive_rows"],
+                    self._aissd_tp_rank,
+                )
         return ResidentWorkerMetadata(
             ready, frozenset({self._aissd_tp_rank}), self._aissd_tp_size
         )
 
-    def _resident_start_step(self, metadata):
+    def _resident_start_step(
+        self, metadata: "LMCacheConnectorMetadata", request_ids: Sequence[str] = (),
+        query_starts: Sequence[int] = (),
+    ) -> None:
+        """Activate the scheduler's prefill plans and Decode ownership for this step."""
         if not self._resident_budget:
             return
         import torch
@@ -648,7 +804,7 @@ class ResidentConnectorMixin:
         prefill = {req: state for req, state in states.items() if state.get("prefill")}
         self._resident_current = {req: state for req, state in states.items() if not state.get("prefill")}
         if prefill:
-            self._resident_begin_prefill(metadata, prefill)
+            self._resident_begin_prefill(metadata, prefill, request_ids, query_starts)
         else:
             # The previous eager forward was fenced before the scheduler could
             # advance. Its staging workspace is not needed during decode.

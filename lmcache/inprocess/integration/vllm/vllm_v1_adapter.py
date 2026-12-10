@@ -1522,6 +1522,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 raise RuntimeError("LMCache engine is unavailable or unhealthy")
             self._start_load_kv(forward_context, **kwargs)
             ctx = self._sparse_current_step_context or {}
+            prefill = getattr(self, "_resident_prefill_current", None) or {}
             status = (
                 tuple(kwargs.get("request_ids", ())),
                 tuple(ctx.get("req_ids", ())),
@@ -1532,6 +1533,16 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 ctx.get("aissd_tp_decode_steps", ()),
                 ctx.get("aissd_tp_prefix_tokens", ()),
                 ctx.get("aissd_resident_active", False),
+                prefill.get("query_starts", ()),
+                tuple(
+                    (
+                        row["req_id"],
+                        row["state"]["prefix_tokens"],
+                        row["state"]["external_tail_tokens"],
+                        row["state"]["total_tokens"],
+                    )
+                    for row in prefill.get("rows", {}).values()
+                ),
             )
         except Exception as exc:
             logger.exception("SSD Sparse KV TP step preparation failed")
@@ -1545,10 +1556,12 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             )
         for rank, (peer, error) in enumerate(peers):
             if error is not None:
+                self._resident_abort_prefill_prefetch()
                 raise RuntimeError(
                     f"SSD Sparse KV TP prepare failed on rank {rank}: {error}"
                 )
             if peer != peers[0][0]:
+                self._resident_abort_prefill_prefetch()
                 raise RuntimeError(
                     f"SSD Sparse KV TP ranks disagree on step metadata: {peers}"
                 )
@@ -1665,22 +1678,25 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     ),
                 }
 
-        self._resident_start_step(metadata)
+        self._resident_start_step(
+            metadata,
+            request_ids=kwargs.get("request_ids", ()),
+            query_starts=kwargs.get("request_query_start_loc", ()),
+        )
 
-        # Archived pages in the staged prefill table are null. Its attention
-        # path restores each layer separately and never calls full retrieve.
-        if getattr(self, "_resident_prefill_current", None):
-            self._sparse_local_runtime_requests.clear()
-            for request in metadata.requests:
-                if request.load_spec is not None:
-                    self._stats_monitor.update_interval_vllm_hit_tokens(
-                        request.load_spec.vllm_cached_tokens)
-                    self._stats_monitor.update_interval_prompt_tokens(len(request.token_ids))
-            return
+        prefill = getattr(self, "_resident_prefill_current", None)
+        # Staged rows restore archived pages one layer at a time. Other rows
+        # still take their usual load and sparse Decode paths.
+        staged_ids = (
+            {row["req_id"] for row in prefill["rows"].values()} if prefill else set()
+        )
 
         last_idx = -1
         for idx, request in enumerate(metadata.requests):
-            if request.load_spec is None or not request.load_spec.can_load:
+            if (
+                request.req_id in staged_ids or request.load_spec is None
+                or not request.load_spec.can_load
+            ):
                 continue
             last_idx = idx
 
@@ -1694,6 +1710,8 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     len(request.token_ids)
                 )
 
+            if request.req_id in staged_ids:
+                continue
             if request.load_spec is None or not request.load_spec.can_load:
                 if _sparse_kv_debug_enabled():
                     logger.info(
@@ -4210,7 +4228,10 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         spec = getattr(self, "sparse_kv_spec", SparseKVSpec())
         if not getattr(spec, "enabled", False):
             return None
-        if getattr(self, "_resident_prefill_current", None):
+        if (
+            getattr(self, "_resident_prefill_current", None)
+            and getattr(self, "_aissd_tp_size", 1) == 1
+        ):
             return None
         t_prepare0 = time.perf_counter()
         t_candidate0 = 0.0

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded next-layer prefetch for the single-request staged prefill path.
+"""Bounded prefetch of staged prefill history in layer and batch order.
 
 One CPU worker runs the existing blocking GDS reader in a CUDA device/stream
 context. It never synchronizes the compute stream. A future certifies read
@@ -19,11 +19,11 @@ class _Slot:
     buffer: object
     available: object
     future: object = None
-    layer: object = None
+    job: int | None = None
 
 
 class PrefetchingPrefillLayerStager(PrefillLayerStager):
-    """Two workspaces, one in-flight layer read, one immutable step plan.
+    """At most two workspaces and one in-flight read for the step's archive plans.
 
     begin_prefetch_step() is called before the model forward. For each layer,
     stage()/paged_view() are followed by finish_layer() AFTER attention has
@@ -38,7 +38,7 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
         self._io_stream = None
         self._executor = None
         self._prefetch_step = None
-        self._armed_layer = None
+        self._armed_job = None
         self._last_prefetch_stats = None
         self._closed = False
 
@@ -56,17 +56,23 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
             raise RuntimeError("AISSD prefill prefetch changed compute streams")
         return stream
 
-    def begin_prefetch_step(self, backend, archive, device, *, req_id, computed):
+    def begin_prefetch_step(
+        self, backend, archive, device, *, req_id, computed, additional_archives=()
+    ):
+        """Queue the first row's history and keep the remaining plans in batch order."""
         import torch
 
         if self._closed or self._prefetch_step is not None:
             raise RuntimeError("AISSD prefill prefetch step was not drained")
-        archive = tuple(archive)
+        archives = tuple(
+            tuple(plan) for plan in (archive, *additional_archives) if plan
+        )
+        num_jobs = self.num_layers * len(archives)
         self._last_prefetch_stats = None
-        self._armed_layer = None
+        self._armed_job = None
         step = {
-            "backend": backend, "archive": archive, "req_id": str(req_id),
-            "computed": int(computed), "next_layer": 0,
+            "backend": backend, "archives": archives, "req_id": str(req_id),
+            "computed": int(computed), "next_job": 0, "num_jobs": num_jobs,
             "started": time.perf_counter(), "submitted_layers": 0,
             "staged_layers": 0, "ready_on_arrival": 0,
             "read_ops": 0, "read_bytes": 0, "io_ms": 0.0,
@@ -75,11 +81,11 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
         }
         # The first cold segment has no historical KV. Do not allocate a
         # staging buffer, launch a thread, or manufacture prefetch work.
-        if archive:
+        if archives:
             if not self._slots:
                 buffer, stream = self._workspace(device)
                 buffers = [buffer]
-                if self.num_layers > 1:
+                if num_jobs > 1:
                     buffers.append(torch.empty_like(buffer))
                 # Torch may reuse an allocation with pending stream work.
                 # External DMA must wait for that work, even on first use.
@@ -98,23 +104,24 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
                 self._executor = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="aissd-prefill-read")
         self._prefetch_step = step
-        if archive:
+        if archives:
             try:
-                self._submit_layer(0)
+                self._submit_read(0)
             except BaseException:
                 self.abort_prefetch_step()
                 raise
 
-    def _submit_layer(self, layer):
+    def _submit_read(self, job: int) -> None:
         step = self._prefetch_step
-        slot = self._slots[layer % len(self._slots)]
+        slot = self._slots[job % len(self._slots)]
         if slot.future is not None:
-            raise RuntimeError("AISSD prefill prefetch queue exceeded one layer")
-        slot.layer = layer
+            raise RuntimeError("AISSD prefill prefetch queue exceeded one read")
+        layer, row = divmod(job, len(step["archives"]))
+        slot.job = job
         # Everything needed by the job is captured now. No worker looks up a
         # mutable request, archive plan, active slot, or current CUDA stream.
         slot.future = self._executor.submit(
-            self._read_job, step["backend"], step["archive"], layer,
+            self._read_job, step["backend"], step["archives"][row], layer,
             slot.buffer, slot.available, self._io_stream)
         step["submitted_layers"] += 1
 
@@ -141,12 +148,22 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
     def stage(self, backend, archive, layer, cache, local_block_ids, *, local_tokens,
               restore_tokens=0):
         step = self._prefetch_step
-        if (step is None or not step["archive"] or self._armed_layer is not None
-                or layer != step["next_layer"] or not 0 <= layer < self.num_layers
-                or backend is not step["backend"] or tuple(archive) != step["archive"]):
+        if (
+            step is None
+            or step["next_job"] >= step["num_jobs"]
+            or self._armed_job is not None
+        ):
             raise RuntimeError("AISSD prefill prefetch request/plan/layer mismatch")
-        self._buffer = self._slots[layer % len(self._slots)].buffer
-        self._armed_layer = layer
+        job = step["next_job"]
+        expected_layer, row = divmod(job, len(step["archives"]))
+        if (
+            layer != expected_layer
+            or backend is not step["backend"]
+            or tuple(archive) != step["archives"][row]
+        ):
+            raise RuntimeError("AISSD prefill prefetch request/plan/layer mismatch")
+        self._buffer = self._slots[job % len(self._slots)].buffer
+        self._armed_job = job
         # All geometry checks, warm-tail restoration, and local-page gathers
         # use the existing implementation. Only _read_archive is substituted.
         return super().stage(
@@ -159,11 +176,11 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
             # PQ construction after prefill deliberately keeps its existing
             # synchronous K-only path and the same tail-token correction.
             return super()._read_archive(backend, archive, layer, buffer, stream, planes)
-        if (planes != (0, 1) or self._armed_layer != layer
-                or backend is not step["backend"] or tuple(archive) != step["archive"]):
+        job = self._armed_job
+        if job is None or planes != (0, 1):
             raise RuntimeError("AISSD prefill prefetch consumed an unexpected read")
-        slot = self._slots[layer % len(self._slots)]
-        if slot.buffer is not buffer or slot.layer != layer or slot.future is None:
+        slot = self._slots[job % len(self._slots)]
+        if slot.buffer is not buffer or slot.job != job or slot.future is None:
             raise RuntimeError("AISSD prefill prefetch buffer is not ready for this layer")
         self._check_compute_stream()
         future = slot.future
@@ -174,12 +191,12 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
         finally:
             waited = (time.perf_counter() - started) * 1000
             step["host_wait_ms"] += waited
-            if layer == 0:
+            if job == 0:
                 step["first_layer_wait_ms"] += waited
         # A submission is not a completion: publish readiness only after the
         # worker has checked every byte count and synchronized its I/O stream.
         slot.future = None
-        slot.layer = None
+        slot.job = None
         step["ready_on_arrival"] += int(was_ready)
         step["staged_layers"] += 1
         for name, value in result.items():
@@ -189,17 +206,21 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
         import torch
 
         step = self._prefetch_step
-        if (step is None or self._armed_layer != layer or layer != step["next_layer"]):
+        job = self._armed_job
+        if (
+            step is None or job is None or job != step["next_job"]
+            or layer != job // len(step["archives"])
+        ):
             raise RuntimeError("AISSD prefill prefetch attention was not staged")
         stream = self._check_compute_stream()
-        slot = self._slots[layer % len(self._slots)]
+        slot = self._slots[job % len(self._slots)]
         consumed = torch.cuda.Event()
         consumed.record(stream)
         slot.available = consumed
-        self._armed_layer = None
-        step["next_layer"] += 1
-        if step["next_layer"] < self.num_layers:
-            self._submit_layer(step["next_layer"])
+        self._armed_job = None
+        step["next_job"] += 1
+        if step["next_job"] < step["num_jobs"]:
+            self._submit_read(step["next_job"])
 
     def forward(self, attention, backend, archive, layer, cache, local_block_ids,
                 *, query, local_tokens, softmax_scale):
@@ -219,8 +240,8 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
         error = None
         # An exception may occur after stage() has enqueued a local gather or
         # some attention work, before finish_layer() could record its fence.
-        if self._armed_layer is not None:
-            slot = self._slots[self._armed_layer % len(self._slots)]
+        if self._armed_job is not None:
+            slot = self._slots[self._armed_job % len(self._slots)]
             consumed = torch.cuda.Event()
             consumed.record(self._check_compute_stream())
             slot.available = consumed
@@ -244,7 +265,7 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
                         # I/O completion. Keep owning the allocation until
                         # the background DMA/read has actually stopped.
                 slot.future = None
-                slot.layer = None
+                slot.job = None
         # No CPU task can still write these buffers. Fence their last GPU use
         # before another step/request/PQ builder or the allocator may reuse them.
         for slot in self._slots:
@@ -260,8 +281,7 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
         step = self._prefetch_step
         if step is None:
             return self._last_prefetch_stats
-        if step["archive"] and (self._armed_layer is not None
-                                or step["next_layer"] != self.num_layers):
+        if self._armed_job is not None or step["next_job"] != step["num_jobs"]:
             self.abort_prefetch_step()
             raise RuntimeError("AISSD prefill prefetch did not finish all layers")
         try:
@@ -272,6 +292,7 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
             stats = {name: step[name] for name in names}
             stats.update(
                 prefetched_layers=max(0, step["submitted_layers"] - 1),
+                archive_rows=len(step["archives"]),
                 workspace_bytes=self.allocated_bytes,
                 buffers=len(self._slots),
                 wall_ms=(time.perf_counter() - step["started"]) * 1000)
@@ -279,7 +300,7 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
             return stats
         finally:
             self._prefetch_step = None
-            self._armed_layer = None
+            self._armed_job = None
 
     def abort_prefetch_step(self):
         if self._prefetch_step is None:
@@ -288,7 +309,7 @@ class PrefetchingPrefillLayerStager(PrefillLayerStager):
             self._drain(cancel=True)
         finally:
             self._prefetch_step = None
-            self._armed_layer = None
+            self._armed_job = None
             self._last_prefetch_stats = None
 
     def close(self):
