@@ -1767,6 +1767,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     "slot_mapping": slot_mapping[:lmcache_cached_tokens],
                     "lmcache_cached_tokens": lmcache_cached_tokens,
                     "vllm_cached_tokens": request.load_spec.vllm_cached_tokens,
+                    "apc_prefix_tokens": masked_token_count,
                     "request_configs": request.request_configs,
                     "sparse_spec": sparse_spec,
                     "indexcache_policy": request.indexcache_policy,
@@ -3602,6 +3603,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
 
         ctx = {
             "req_ids": [],
+            "host_apc_prefix_tokens": (),
             "active_reqs": torch.zeros((), dtype=torch.int32, device=device),
             "req_token_lens": torch.zeros(max_reqs, dtype=torch.int32, device=device),
             "req_vllm_cached_tokens": torch.zeros(max_reqs, dtype=torch.int32, device=device),
@@ -3611,8 +3613,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             "selected_block_table": torch.full((max_reqs, max_selected_blocks), -1, dtype=torch.int32, device=device),
             "selected_block_lens": torch.zeros(max_reqs, dtype=torch.int32, device=device),
             "selected_ready_flags": torch.zeros(max_reqs, dtype=torch.int32, device=device),
-            # Blocks whose KV was produced locally after the immutable LMCache
-            # prefix boundary (suffix-prefill tokens plus generated tokens).
+            # GPU prefix-cache blocks and locally computed suffix/decode blocks.
             # They are deliberately separate from selected_block_table:
             # selected_* describes remote SSD IO, while local_* is appended
             # only to the attention view after the selector returns.
@@ -3795,12 +3796,12 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         step_context: dict[str, Any],
         local_runtime_requests: dict[str, dict[str, Any]],
     ) -> None:
-        """Publish suffix/generated-token KV blocks for sparse decode.
+        """Publish GPU-resident KV blocks for sparse decode.
 
-        Blocks before the immutable, chunk-aligned LMCache boundary are remote
-        selector candidates. Blocks at or after it were produced locally. Keep
-        the two sets separate and append local blocks only to the attention
-        view after remote selection.
+        Complete chunks filtered out of SSD selection by the GPU prefix cache
+        and the locally computed suffix enter attention through this table.
+        The boundary chunk stays eligible for SSD selection when a GPU prefix
+        ends inside it.
         """
         local_table = step_context.get("local_block_table")
         local_block_lens = step_context.get("local_block_lens")
@@ -3848,6 +3849,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
         all_metadata_ready = True
         all_decode = True
         backend_name = str(step_context.get("aissd_selector_backend", "host"))
+        use_ssd_selector = backend_name in ("ssd-cpu", "ssd-npu")
 
         for row, req_id in enumerate(req_ids[:active_reqs]):
             local = local_runtime_requests.get(str(req_id))
@@ -3899,6 +3901,18 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     f"available_blocks={len(block_ids)}"
                 )
             local_blocks = block_ids[first_local_block:end_context_block]
+            if use_ssd_selector:
+                apc_tokens = step_context["host_apc_prefix_tokens"][row]
+                if apc_tokens > cached_tokens or apc_tokens % block_size:
+                    raise RuntimeError(
+                        "Invalid GPU prefix-cache boundary for sparse attention: "
+                        f"req_id={req_id} apc_tokens={apc_tokens} "
+                        f"lmcache_cached_tokens={cached_tokens} "
+                        f"block_size={block_size}"
+                    )
+                if apc_tokens:
+                    local_blocks = block_ids[: apc_tokens // block_size] + local_blocks
+                    local_tokens += apc_tokens
             expected_local_blocks = cdiv(local_tokens, block_size)
             if len(local_blocks) != expected_local_blocks:
                 raise RuntimeError(
@@ -3935,7 +3949,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
 
             # The host selector has already populated the remote list. SSD
             # backends compose remote+local after their q-aware RPC.
-            if backend_name not in ("ssd-cpu", "ssd-npu"):
+            if not use_ssd_selector:
                 remote_blocks = int(
                     step_context["selected_block_lens"][row]
                     .detach().cpu().item()
@@ -4341,6 +4355,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 )
                 step_context["active_reqs"].zero_()
                 step_context["req_ids"] = []
+                step_context["host_apc_prefix_tokens"] = ()
                 step_context["req_token_lens"].zero_()
                 step_context["req_vllm_cached_tokens"].zero_()
                 step_context["req_lmcache_cached_tokens"].zero_()
@@ -4394,6 +4409,11 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             )
             step_context["active_reqs"].fill_(len(req_ids))
             step_context["req_ids"] = req_ids
+            # The candidate mask survives decode-only steps with no new LoadSpec.
+            # Rebuilt selector rows without APC have no filtered prefix.
+            step_context["host_apc_prefix_tokens"] = tuple(
+                runtime.get("apc_prefix_tokens", 0) for runtime in runtime_items
+            )
             # Clear whole buffers first so stale rows from previous larger batches
             # cannot leak into the graph-captured custom op.
             step_context["req_token_lens"].zero_()
