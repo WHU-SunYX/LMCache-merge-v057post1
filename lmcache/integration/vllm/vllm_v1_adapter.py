@@ -710,6 +710,7 @@ class ReqMeta:
         discard_partial_chunks: bool = True,
         save_decode_cache: bool = False,
         force_sparse_metadata: bool = False,
+        sparse_query_position: Optional[int] = None,
     ) -> Optional["ReqMeta"]:
         """Create the request metadata from a request tracker.
 
@@ -720,6 +721,8 @@ class ReqMeta:
             load_spec (Optional[LoadSpec]): the load spec for KV cache loading.
             discard_partial_chunks (bool): whether to discard partial chunks.
             save_decode_cache (bool): whether to save the cache in decode phase.
+            sparse_query_position: Zero-based position from vLLM for a cached
+                single-token SSD step. Leave unset for tracker-based metadata.
 
         Returns:
             the request metadata if we need to perform load/save
@@ -830,14 +833,22 @@ class ReqMeta:
             total_chunks_for_req = math.ceil(tracker.prompt_len / lmcache_chunk_size)
             tracker.disagg_spec.total_chunks = total_chunks_for_req
 
-        # The tracker already includes the token scheduled for this decode
-        # forward. Sparse decode metadata carries the history BEFORE that token;
-        # _publish_sparse_local_metadata() adds the current query exactly once.
-        # Passing input_token_len here would expose one unwritten KV slot to FA.
-        sparse_is_decode_phase = bool(
-            tracker.is_decode_phase and input_token_len >= tracker.prompt_len
-        )
-        sparse_context_token_count = input_token_len - int(sparse_is_decode_phase)
+        # A scheduled query can precede its sampled ID on the CPU. Keep
+        # real IDs for load/save keys, but use the worker's position for FA.
+        # The worker adds the current query once on decode. A one-token
+        # prompt suffix is still prefill and includes the entire input span.
+        if sparse_query_position is not None:
+            sparse_is_decode_phase = sparse_query_position >= tracker.prompt_len
+            sparse_context_token_count = (
+                sparse_query_position
+                if sparse_is_decode_phase
+                else sparse_query_position + 1
+            )
+        else:
+            sparse_is_decode_phase = bool(
+                tracker.is_decode_phase and input_token_len >= tracker.prompt_len
+            )
+            sparse_context_token_count = input_token_len - int(sparse_is_decode_phase)
 
         # Note: We keep load_spec even when can_load=False to pass metrics to worker
         return ReqMeta(
@@ -3583,14 +3594,9 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                     f"lmcache_cached_tokens={cached_tokens}"
                 )
 
-            # RequestTracker metadata is published one scheduling transition
-            # behind the model input on decode-only steps: context_tokens
-            # contains the uncached suffix and previously materialized decode
-            # tokens, while the one-token query being executed already owns a
-            # KV-cache slot in block_ids.  Include that current token in both
-            # the compact FA sequence length and the local block-table slice.
-            # Prefill (including a short suffix prefill) already reports its
-            # complete query span, so it must not receive this adjustment.
+            # Decode metadata ends just before this query. Include the
+            # current KV slot in both the FA length and the page slice.
+            # Prefill already reports the entire input span.
             attention_context_tokens = context_tokens + (1 if is_decode else 0)
             local_tokens = attention_context_tokens - cached_tokens
             if local_tokens > 0 and cached_tokens % block_size != 0:
@@ -5790,6 +5796,22 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
             )
 
             self._resident_update_tracker(request_tracker, scheduler_output)
+            # The scheduler snapshots this row before advancing the request.
+            # Async scheduling may leave all_token_ids one sample behind.
+            # Never pad the tracker or change the tokens used for GDS keys.
+            sparse_query_position = None
+            if (
+                self.sparse_kv_spec.enabled
+                and self.sparse_kv_spec.sparse_kv_backend in ("ssd-cpu", "ssd-npu")
+                and request_tracker.num_lmcache_cached_tokens > 0
+                and not self._resident_budget
+                and num_new_tokens == 1
+                and self._vllm_config.speculative_config is None
+            ):
+                positions = getattr(cached_reqs, "num_computed_tokens", None)
+                if positions is not None:
+                    sparse_query_position = int(positions[i])
+
             req_meta = ReqMeta.from_request_tracker(
                 request_tracker,
                 self._block_size,
@@ -5797,6 +5819,7 @@ class LMCacheConnectorV1Impl(ResidentConnectorMixin):
                 load_spec=load_spec,
                 discard_partial_chunks=self._discard_partial_chunks,
                 save_decode_cache=self.config.save_decode_cache,
+                sparse_query_position=sparse_query_position,
                 force_sparse_metadata=bool(
                     self.sparse_kv_spec.enabled
                     and (request_tracker.num_lmcache_cached_tokens > 0
